@@ -1,0 +1,64 @@
+name: FM1 Studio P2 x64 Division A-B
+on:
+  push:
+    branches: ['research/performance-p2']
+    paths:
+      - '.github/workflows/fm1-studio-p2.yml'
+      - 'tools/Run-FM1-P2-AB.*'
+      - 'tools/fm1-studio-diagnostic.ps1'
+      - 'crates/fm1-core/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: c9265e71623d03604201ff9c26be0fb75d6aa6fc
+          path: baseline
+      - name: Build P1 reference
+        working-directory: baseline
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test P2 candidate
+        shell: pwsh
+        run: |
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and stage P2
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item baseline/target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/fm1-live-baseline.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-P2-AB.ps1, tools/Run-FM1-P2-AB.bat, docs/fm1-studio-p2.md, LICENSE stage/
+          Add-Content stage/BUILD.txt "P1 reference c9265e71623d03604201ff9c26be0fb75d6aa6fc; P2 candidate $env:GITHUB_SHA"
+      - name: Windows PowerShell 5.1 A-B exactness gate
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-P2-AB.ps1 -Output "$env:RUNNER_TEMP\fm1-p2-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware" -Rounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload A-B logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-P2-CI-Results
+          path: ${{ runner.temp }}/fm1-p2-smoke/
+          if-no-files-found: warn
+      - name: Upload portable A-B package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-P2-Division-AB-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30
