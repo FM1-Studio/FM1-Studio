@@ -1,8 +1,8 @@
 //! x86-64 code for a block prefix: the AArch64 compiler's plan (jit.rs) for prefixes, chains,
 //! RAM guards and a runner's stops, with the System V calling convention (Linux, and Windows too:
 //! jit.rs declares the entry and the helpers `extern "sysv64"`). Not op for op: a guest register
-//! is read and written in the Cpu at each use (jit.rs keeps them in host registers within a
-//! block, its `RegCache`), and `Un`, `Div`, the pair loads and stores, `sti` / `cli` and the
+//! is normally read and written in the Cpu at each use, except in local pure integer runs
+//! (see `LocalRegCache`). `Un`, some `Div`, the pair loads and stores, `sti` / `cli` and the
 //! byte reversals, which jit.rs has code for, go through the interpreter's executor here.
 //!
 //! Register plan (callee-saved, so helpers may be called freely):
@@ -469,6 +469,205 @@ impl Gen<'_> {
         self.exit_imm(next_pc, count);
         self.a.bind(go);
     }
+}
+
+// R3C: a real, local write-back GPR cache. All of these registers are volatile
+// in the generated code's SysV64 ABI, including on Windows. The six dedicated
+// callee-saved registers and stack frame are unchanged. R11 is reserved as
+// scratch for aliasing/noncommutative operations. A cache exists ONLY along
+// an uninterrupted, non-probe sequence of known pure register operations.
+const LOCAL_POOL: [Reg; 8] = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10];
+
+fn guest_mask(r: u8) -> u16 { 1u16 << (r & 15) }
+
+#[derive(Default)]
+struct LocalRegCache {
+    guest: [Option<u8>; 8],
+    dirty: [bool; 8],
+    used: [u32; 8],
+    clock: u32,
+}
+
+impl LocalRegCache {
+    // Keep source operands resident while allocating another source or destination.
+    // Read misses load the old value; a write-only miss need not load it.
+    fn get(&mut self, g: &mut Gen, r: u8, keep: u16, read: bool) -> Reg {
+        let r = r & 15;
+        let i = if let Some(i) = self.guest.iter().position(|&x| x == Some(r)) {
+            i
+        } else {
+            let i = self.guest.iter().position(Option::is_none).unwrap_or_else(|| {
+                (0..LOCAL_POOL.len())
+                    .filter(|&i| keep & guest_mask(self.guest[i].unwrap()) == 0)
+                    .min_by_key(|&i| self.used[i]).expect("at most two pinned source operands")
+            });
+            if self.dirty[i] {
+                g.st_reg(LOCAL_POOL[i], self.guest[i].unwrap());
+            }
+            self.guest[i] = Some(r);
+            self.dirty[i] = false;
+            if read { g.ld_reg(LOCAL_POOL[i], r); }
+            i
+        };
+        self.clock += 1;
+        self.used[i] = self.clock;
+        if !read { self.dirty[i] = true; }
+        LOCAL_POOL[i]
+    }
+
+    fn flush(&mut self, g: &mut Gen) {
+        for (i, &host) in LOCAL_POOL.iter().enumerate() {
+            if self.dirty[i] {
+                g.st_reg(host, self.guest[i].unwrap());
+            }
+        }
+        *self = Self::default();
+    }
+}
+
+fn local_alu(op: Op) -> bool {
+    matches!(op, Op::Add | Op::Sub | Op::RSub | Op::Or | Op::Xor | Op::And | Op::AndNot | Op::Mul)
+}
+fn local_copy(a: &mut Asm, d: Reg, s: Reg) {
+    if d != s { a.mov_rr(d, s); }
+}
+fn local_alu_code(op: Op) -> Alu {
+    match op {
+        Op::Add => Alu::Add, Op::Sub => Alu::Sub,
+        Op::Or => Alu::Or, Op::Xor => Alu::Xor, Op::And => Alu::And,
+        _ => unreachable!("not a two-operand integer ALU op"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LocalOp {
+    Nop,
+    Copy { d: u8, s: u8 },
+    Imm { d: u8, v: u32 },
+    Binary { d: u8, a: u8, b: u8, op: Op },
+    Immediate { d: u8, a: u8, v: u32, op: Op },
+    Shift { d: u8, s: u8, n: u8, op: Sh },
+    FromSp { d: u8, v: u32 },
+}
+impl LocalOp {
+    fn decode(b: &crate::BOp) -> Option<Self> {
+        if b.careful || b.glue || b.pair_head { return None; }
+        Some(match b.fast {
+            Fast::Nop => Self::Nop,
+            Fast::Mov { d, s } => Self::Copy { d, s },
+            Fast::MovI { d, v } => Self::Imm { d, v },
+            Fast::AddRI { d, s, v } => Self::Immediate { d, a: s, v, op: Op::Add },
+            Fast::ShlI { d, s, n } => Self::Shift { d, s, n, op: Sh::Shl },
+            Fast::SarI { d, s, n } => Self::Shift { d, s, n, op: Sh::Sar },
+            Fast::Alu3 { d, a, b, op } if local_alu(op) => Self::Binary { d, a, b, op },
+            Fast::Alu2 { d, b, op } if local_alu(op) => Self::Binary { d, a: d, b, op },
+            Fast::Alu3I { d, a, v, op } if local_alu(op) => Self::Immediate { d, a, v, op },
+            Fast::Alu2I { d, v, op } if local_alu(op) => Self::Immediate { d, a: d, v, op },
+            Fast::A4 { d, s, op, rk: 0, rv } if local_alu(op) =>
+                Self::Binary { d, a: s, b: rv as u8, op },
+            Fast::A4 { d, s, op, rk: 1, rv } if local_alu(op) =>
+                Self::Immediate { d, a: s, v: rv, op },
+            Fast::RFromSp { d, v } => Self::FromSp { d, v },
+            _ => return None,
+        })
+    }
+
+    fn emit(self, g: &mut Gen, c: &mut LocalRegCache) {
+        match self {
+            Self::Nop => {}
+            Self::Copy { d, s } => {
+                if (d & 15) != (s & 15) {
+                    let s_host = c.get(g, s, 0, true);
+                    let d_host = c.get(g, d, guest_mask(s), false);
+                    local_copy(&mut g.a, d_host, s_host);
+                }
+            }
+            Self::Imm { d, v } => {
+                let d = c.get(g, d, 0, false);
+                g.a.mov_ri(d, v);
+            }
+            Self::FromSp { d, v } => {
+                let d = c.get(g, d, 0, false);
+                g.ld_sp(d);
+                g.add_imm(d, v);
+            }
+            Self::Shift { d, s, n, op } => {
+                let s_host = c.get(g, s, 0, true);
+                let d = c.get(g, d, guest_mask(s), false);
+                local_copy(&mut g.a, d, s_host);
+                if n & 31 != 0 { g.a.sh_i(op, d, n & 31); }
+            }
+            Self::Immediate { d, a, v, op } => {
+                let a_host = c.get(g, a, 0, true);
+                let d = c.get(g, d, guest_mask(a), false);
+                local_copy(&mut g.a, d, a_host);
+                match op {
+                    Op::RSub => { g.a.neg(d); g.add_imm(d, v); }
+                    Op::AndNot => g.a.alu_ri(Alu::And, d, !v),
+                    Op::Mul => { g.a.mov_ri(R11, v); g.a.imul(d, R11); }
+                    _ => g.a.alu_ri(local_alu_code(op), d, v),
+                }
+            }
+            Self::Binary { d, a, b, op } => {
+                let a_host = c.get(g, a, 0, true);
+                let b_host = c.get(g, b, guest_mask(a), true);
+                let d = c.get(g, d, guest_mask(a) | guest_mask(b), false);
+                // Reverse subtraction is subtraction with reversed inputs.
+                let (a, b, op) = if matches!(op, Op::RSub) {
+                    (b_host, a_host, Op::Sub)
+                } else { (a_host, b_host, op) };
+                if matches!(op, Op::AndNot) {
+                    // Save the complemented rhs before overwriting an aliased destination.
+                    local_copy(&mut g.a, R11, b);
+                    g.a.not(R11);
+                    local_copy(&mut g.a, d, a);
+                    g.a.alu_rr(Alu::And, d, R11);
+                } else {
+                    let commutes = matches!(op, Op::Add | Op::And | Op::Or | Op::Xor | Op::Mul);
+                    // For a noncommutative operation whose destination aliases the rhs,
+                    // compute in scratch first. For commutative ops use the existing rhs.
+                    let (out, rhs) = if d == a {
+                        (d, b)
+                    } else if d == b && commutes {
+                        (d, a)
+                    } else if d == b {
+                        local_copy(&mut g.a, R11, a);
+                        (R11, b)
+                    } else {
+                        local_copy(&mut g.a, d, a);
+                        (d, b)
+                    };
+                    if matches!(op, Op::Mul) {
+                        g.a.imul(out, rhs);
+                    } else {
+                        g.a.alu_rr(local_alu_code(op), out, rhs);
+                    }
+                    local_copy(&mut g.a, d, out);
+                }
+            }
+        }
+    }
+}
+
+// Choose only a run of at least two eligible instructions with cross-op GPR
+// reuse. Avoid the cache for unrelated singleton operations. A glued pair's
+// second instruction is also excluded, even if its own op would be eligible.
+// The returned end is exclusive and is always at least start + 1.
+fn local_span(ops: &[crate::BOp], start: usize, probe: bool) -> (usize, bool) {
+    if probe { return (start + 1, false); }
+    let mut end = start;
+    let mut seen = 0u16;
+    let mut reuse = false;
+    while end < ops.len() && !(end > 0 && ops[end - 1].glue) {
+        let b = &ops[end];
+        if LocalOp::decode(b).is_none() { break; }
+        let Some((r, w)) = b.fast.regs_rw() else { break; };
+        let used = r | w;
+        reuse |= seen & used != 0;
+        seen |= used;
+        end += 1;
+    }
+    (end.max(start + 1), end - start >= 2 && reuse)
 }
 
 /// Native code for one plain micro-op, instruction `idx` of its block (the helpers' tick index),
@@ -1065,7 +1264,21 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
     let mut pc = pc0;
     // instructions so far (a swapped pair is two)
     let mut ins = 0u32;
-    for op in ops {
+    let mut local = LocalRegCache::default();
+    let (mut span_end, mut cached) = (0usize, false);
+    for (i, op) in ops.iter().enumerate() {
+        if i == span_end {
+            // The old region is over: state must be in Cpu before ANY ordinary
+            // operation (helper, control flow, pair), or a new independent region.
+            local.flush(g);
+            (span_end, cached) = local_span(ops, i, probe);
+        }
+        if cached {
+            LocalOp::decode(op).expect("eligible local span").emit(g, &mut local);
+            ins += 1;
+            pc += op.len as u32;
+            continue;
+        }
         if probe && ins > 0 {
             g.probe_point(pc, ins);
         }
@@ -1121,6 +1334,8 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             break; // (the block's last op)
         }
     }
+    // All guest state is materialized before leaving or chaining.
+    local.flush(g);
     // fell off the end of the prefix
     if !ops.last().is_some_and(|o| o.fast.may_jump()) {
         g.chain(pc, ins);

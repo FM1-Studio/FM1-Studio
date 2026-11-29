@@ -2699,6 +2699,106 @@ mod tests {
             assert_eq!(bus.data, reference.data, "{paths:?} case {case}: {block:?}");
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_local_regcache_aliases_and_evictions_match_interpreter() {
+        use crate::Op;
+        let mut jit = Jit::new(false).unwrap();
+        let mut cases: Vec<Vec<Fast>> = Vec::new();
+        // Destination aliases lhs, rhs, both, or neither; reverse subtraction,
+        // complemented rhs and wrapping multiplication use different paths.
+        for alu in [Op::Add, Op::Sub, Op::RSub, Op::Or, Op::Xor, Op::And, Op::AndNot, Op::Mul] {
+            for (d, a, b) in [(0, 0, 1), (1, 0, 1), (2, 0, 1), (0, 0, 0), (2, 0, 0)] {
+                cases.push(vec![
+                    Fast::MovI { d: a, v: 0x8000_0001 },
+                    Fast::MovI { d: b, v: 0xffff_fffd },
+                    Fast::Alu3 { d, a, b, op: alu },
+                    Fast::Alu2I { d, v: 0xffff_ffff, op: alu },
+                    Fast::A4 { d, s: d, op: alu, rk: 1, rv: 0x8000_0000 },
+                    Fast::Mov { d: 15, s: d },
+                ]);
+            }
+        }
+        // Sixteen live values exceed the eight host slots. Each value is
+        // overwritten, spilled, then read again; verify both clean and dirty reuse.
+        let mut wide = Vec::new();
+        for r in 0..16u8 {
+            wide.push(Fast::MovI { d: r, v: 0x1234_5678u32.wrapping_mul(r as u32 + 1) });
+        }
+        for r in 0..16u8 { wide.push(Fast::Alu2I { d: r, v: 0xffff_fffd, op: Op::Add }); }
+        cases.push(wide);
+        cases.push(vec![
+            Fast::RFromSp { d: 0, v: u32::MAX },
+            Fast::ShlI { d: 1, s: 0, n: 31 },
+            Fast::SarI { d: 2, s: 1, n: 31 },
+            Fast::AddRI { d: 3, s: 2, v: 0x8000_0001 },
+            Fast::A4 { d: 3, s: 0, op: Op::Sub, rk: 0, rv: 3 },
+            Fast::Mov { d: 4, s: 4 },
+        ]);
+        for (id, seq) in cases.into_iter().enumerate() {
+            let mut bus = Memory::new();
+            let mut reference = Memory::new();
+            let mem = bus.jit_mem().unwrap();
+            let mut cpu = Cpu::new(0);
+            let mut expected = Cpu::new(0);
+            cpu.regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x1020_3041));
+            cpu.sp = 192;
+            expected.regs = cpu.regs;
+            expected.sp = cpu.sp;
+            let block: Vec<BOp> = seq.iter().copied().map(op).collect();
+            for (i, &fast) in seq.iter().enumerate() {
+                expected.pc = expected.exec_fast(&mut reference, fast, 2 * (i as u32 + 1))
+                    .unwrap_or(2 * (i as u32 + 1));
+            }
+            let code = hot(&mut jit, id, 0, &block, &mem);
+            let k = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, seq.len() as u32, false) }.0;
+            assert_eq!(k, seq.len() as u32, "case {id}");
+            assert_eq!((cpu.regs, cpu.pc, cpu.sp), (expected.regs, expected.pc, expected.sp), "case {id}: {seq:?}");
+            assert_eq!(bus.data, reference.data, "case {id}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_local_regcache_flushes_before_helper_exit_and_chain() {
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        let mut cpu = Cpu::new(0);
+        let mut j = Jit::new(false).unwrap();
+        j.stops = true;
+        let code = hot(&mut j, 0, 0, &[
+            op(Fast::MovI { d: 1, v: MMIO - 4 }),
+            op(Fast::AddRI { d: 1, s: 1, v: 4 }),
+            op(Fast::MovI { d: 0, v: 42 }),
+            op(Fast::LdW { d: 2, b: 1, off: 0 }),
+            op(Fast::MovI { d: 0, v: 999 }),
+            op(Fast::AddRI { d: 0, s: 0, v: 1 }),
+        ], &mem);
+        bus.mmio = 77;
+        bus.due_on_mmio = true;
+        assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 100, false) }.0, 4);
+        assert_eq!((cpu.pc, cpu.regs[0], cpu.regs[1], cpu.regs[2]), (8, 42, MMIO, 77));
+        // Reset the bus and run an independent chained pair of cached regions.
+        bus.due_on_mmio = false;
+        bus.due = false;
+        let from = hot(&mut j, 1, 32, &[
+            op(Fast::MovI { d: 4, v: 10 }),
+            op(Fast::AddRI { d: 4, s: 4, v: 5 }),
+            op(Fast::Goto { target: 64 }),
+        ], &mem);
+        hot(&mut j, 2, 64, &[
+            op(Fast::Mov { d: 5, s: 4 }),
+            op(Fast::AddRI { d: 5, s: 5, v: 2 }),
+        ], &mem);
+        let (_, slot, _) = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) };
+        unsafe { link(slot, j.body(2).unwrap()); }
+        cpu.regs[4] = 0;
+        cpu.regs[5] = 0;
+        cpu.stop_rest = 0;
+        assert_eq!(unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) }.0, 5);
+        assert_eq!((cpu.pc, cpu.regs[4], cpu.regs[5]), (68, 15, 17));
+    }
+
     #[test]
     fn a_runners_stretch_leaves_where_a_call_would_end() {
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
