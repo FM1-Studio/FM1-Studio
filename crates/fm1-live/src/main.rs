@@ -867,7 +867,7 @@ fn start_audio(ring: Arc<AudioRing>, buffer: Option<u32>) -> Result<cpal::Stream
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
             eprintln!("audio: a {:?} buffer: {e}; the device's own it is", config.buffer_size);
             config.buffer_size = cpal::BufferSize::Default;
-            output_stream(&dev, &config, ring)?
+            output_stream(&dev, &config, ring.clone())?
         }
         Err(e) => return Err(e),
     };
