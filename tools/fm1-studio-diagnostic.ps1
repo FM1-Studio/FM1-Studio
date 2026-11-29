@@ -2,13 +2,16 @@
 # FM1 Studio baseline diagnostic harness. Windows PowerShell 5.1 / PowerShell 7.
 [CmdletBinding()]
 param(
-    [string]$Emulator = (Join-Path $PSScriptRoot 'fm1-live.exe'),
-    [string]$Output = (Join-Path $PSScriptRoot ('FM1-Diagnostic-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
+    [string]$Emulator = '',
+    [string]$Output = '',
     [string]$FirmwareDir = '',
     [ValidateRange(1,5)][int]$Rounds = 1,
     [switch]$KeepAudio
 )
 $ErrorActionPreference = 'Stop'
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Emulator) { $Emulator = Join-Path $scriptDir 'fm1-live.exe' }
+if (-not $Output) { $Output = Join-Path $scriptDir ('FM1-Diagnostic-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 if (-not (Test-Path -LiteralPath $Emulator -PathType Leaf)) {
     throw 'fm1-live.exe not found. Put this script beside it or pass -Emulator with its full path.'
 }
