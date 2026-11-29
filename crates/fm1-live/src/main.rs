@@ -602,7 +602,36 @@ fn load_error(o: &Opts, e: &std::io::Error) -> String {
     format!("cannot read {which}: {e}")
 }
 
+// R3A: compare the two existing frontend run budgets, without changing defaults.
+fn parse_experiment_batch(s: &str) -> Option<u32> {
+    match s { "20000" => Some(20_000), "100000" => Some(100_000), _ => None }
+}
+fn experiment_batch(key: &str, default: u32) -> u32 {
+    match std::env::var(key) {
+        Ok(v) => parse_experiment_batch(&v).unwrap_or_else(|| {
+            eprintln!("{key}: expected 20000 or 100000");
+            std::process::exit(2)
+        }),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => { eprintln!("{key}: {e}"); std::process::exit(2) }
+    }
+}
+
+#[cfg(test)]
+mod experiment_batch_tests {
+    #[test]
+    fn only_the_two_test_budgets_are_valid() {
+        assert_eq!(super::parse_experiment_batch("20000"), Some(20_000));
+        assert_eq!(super::parse_experiment_batch("100000"), Some(100_000));
+        for s in ["0", "1", "20001", "100001", "-20000", "", " 20000", "1000000"] {
+            assert_eq!(super::parse_experiment_batch(s), None);
+        }
+    }
+}
+
 fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
+    let run_batch = experiment_batch("FM1_BENCH_BATCH", 100_000);
+    println!("benchmark run batch: {run_batch}");
     let mut m = match Machine::new(o) {
         Ok(m) => m,
         Err(e) => { eprintln!("{}", load_error(o, &e)); std::process::exit(1); },
@@ -710,12 +739,12 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
             insns += 97_000;
             continue;
         }
-        if let Err(e) = m.run(100_000) {
+        if let Err(e) = m.run(run_batch) {
             usb_audio_save(&m);
             halted(&e);
             std::process::exit(1);
         }
-        insns += 100_000;
+        insns += run_batch as u64;
         if std::env::var_os("FM1_BENCH_TRACE").is_some() {
             // a checkpoint to diff between runs (JIT against the interpreter)
             eprintln!("cp {insns} cyc {} pc {:#010x} sp {:#x} r {:x?}", m.soc.periph.cycles, m.cpu.pc, m.cpu.sp, &m.cpu.regs[..8]);
@@ -748,7 +777,7 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
     let starved = m.soc.refill.starved;
     println!("starved: {starved} audio halves the firmware did not refill in time");
     if let Ok(path) = std::env::var("FM1_BENCH_JSON") {
-        let json = format!("{{\"emulatedMs\":{},\"wallSeconds\":{wall},\"realtime\":{},\"audioFrames\":{frames},\"steadyRealtime\":{},\"starvedHalves\":{starved}}}\n",
+        let json = format!("{{\"emulatedMs\":{},\"wallSeconds\":{wall},\"realtime\":{},\"audioFrames\":{frames},\"steadyRealtime\":{},\"starvedHalves\":{starved},\"runBatch\":{run_batch}}}\n",
             m.soc.periph.ms(), m.soc.periph.ms() as f64 / 1000.0 / wall,
             steady_rt.map_or_else(|| "null".to_owned(), |v| v.to_string()));
         std::fs::write(path, json).expect("write benchmark JSON");
@@ -1610,6 +1639,8 @@ env: FM1_BENCH_KEYS='T:PLAY,T:PLAY^,T:C4@100,T:e0:+3,T:pot:512,T:mHEX'  scripted
                            DIR/audio.raw from the boot (tools/film.py turns them into a video)
      FM1_DUMPRAM=FILE      --bench, --shot: the 1 MiB of RAM at the end
      FM1_BENCH_JSON=FILE   --bench: the speed and the starved audio halves as JSON
+     FM1_BENCH_BATCH=20000|100000 --bench: experimental call budget, default 100000
+     FM1_LIVE_BATCH=20000|100000 -- FM1_LIVE_REPORT only, default 20000
      FM1_BENCH_NOKEYS, FM1_WARMUP_MS=N (1000), FM1_BENCH_THREAD, FM1_BENCH_TRACE, FM1_BENCH_PCS,
      FM1_BENCH_ROUTES      --bench: no default keys, the steady-speed start, a thread, checkpoints, profiles
      FM1_KEY_AT, FM1_KEY_UP, FM1_NO_PLAY, FM1_NO_SKIP, FM1_SKIP_FROM, FM1_DUMP=ADDR  --shot
@@ -1798,6 +1829,18 @@ fn main() {
         std::process::exit(2);
     });
     let live_diagnostic = live_report.is_some();
+    // Only the opt-in live diagnostics can change the live run budget.
+    // The usual GUI path still calls Machine::run(20_000).
+    let live_batch = if live_diagnostic {
+        experiment_batch("FM1_LIVE_BATCH", 20_000)
+    } else {
+        if std::env::var_os("FM1_LIVE_BATCH").is_some() {
+            eprintln!("FM1_LIVE_BATCH requires FM1_LIVE_REPORT (experimental)");
+            std::process::exit(2);
+        }
+        20_000
+    };
+    if live_diagnostic { eprintln!("live diagnostics: run batch {live_batch}"); }
     if live_diagnostic {
         if o.exclusive || o.flash.is_some() || o.usb || o.midi != "none" || m.soc.board != fm1_soc::Board::Fm1 {
             eprintln!("live diagnostics require FM-1, shared output, --midi none, no --flash or --usb");
@@ -1927,7 +1970,7 @@ fn main() {
                     emu_ms < real + LEAD_MS
                 };
                 if behind {
-                    if let Err(e) = m.run(20_000) {
+                    if let Err(e) = m.run(live_batch) {
                         *status.lock().unwrap() = format!("halted: {e}");
                         halted(&e);
                         finish_reason = "halted";

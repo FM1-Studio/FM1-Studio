@@ -7,6 +7,7 @@ param(
     [string]$FirmwareDir = '',
     [ValidateRange(1,5)][int]$Rounds = 1,
     [ValidateSet('Diagnostic','Performance','HostProfile','DetailProfile')][string]$Mode = 'Diagnostic',
+    [ValidateSet('20000','100000')][int]$RunBatch = 100000,
     [switch]$KeepAudio
 )
 $ErrorActionPreference = 'Stop'
@@ -101,7 +102,7 @@ $meta = [ordered]@{
     emulatorSHA256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     cpu=$cpu; logicalProcessors=[Environment]::ProcessorCount
     firmware=@($packages | ForEach-Object { @{ id=$_.Id; version=$_.Version; sha256=$fw[$_.Id].SHA256 } })
-    durationMs=12000; steadyStartMs=4000; rounds=$Rounds
+    durationMs=12000; steadyStartMs=4000; rounds=$Rounds; runBatch=$RunBatch
 }
 $meta | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $out 'metadata.json')
 # Preserve ambient FM1 variables, but do not let an old trace, flash or JIT override alter the baseline.
@@ -133,6 +134,7 @@ try {
                 $env:FM1_BENCH_PANEL=Join-Path $out "$name.ppm"
             }
             $env:FM1_WARMUP_MS='4000'
+            $env:FM1_BENCH_BATCH=[string]$RunBatch
             $env:FM1_BENCH_JSON=$json
             $env:FM1_BENCH_WAV=$pcm
             $hostJson = Join-Path $out "$name.host.json"
@@ -181,6 +183,7 @@ try {
                 if (-not $KeepAudio) { Remove-Item -LiteralPath $pcm -Force }
             } elseif ($status -eq 'ok') { $status='missing-pcm' }
             if ($status -eq 'ok' -and ($null -eq $m -or $m.emulatedMs -lt 12000)) { $status='incomplete' }
+            if ($status -eq 'ok' -and $m.runBatch -ne $RunBatch) { $status='batch-mismatch' }
             if ($Mode -in @('HostProfile','DetailProfile') -and $status -eq 'ok' -and -not (Test-Path -LiteralPath $hostJson)) { $status='missing-host-profile' }
             if ($Mode -eq 'DetailProfile' -and $status -eq 'ok' -and -not (Test-Path -LiteralPath $detailJson)) { $status='missing-detail-profile' }
             $row=[pscustomobject][ordered]@{
@@ -188,7 +191,7 @@ try {
                 emulatedMs=$m.emulatedMs; realtime=$m.realtime; steadyRealtime=$m.steadyRealtime
                 wallSeconds=$m.wallSeconds; audioFrames=$m.audioFrames; starvedHalves=$m.starvedHalves
                 pcmSamples=$samples; nonzeroSamples=$nonzero; peakPCM16=$peak; audioSHA256=$audioHash
-                input=$c.Keys
+                input=$c.Keys; runBatch=$m.runBatch
             }
             $rows += $row
             $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $out 'summary.csv')
