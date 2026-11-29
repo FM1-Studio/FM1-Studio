@@ -17,7 +17,7 @@ pub(super) fn run(o: &Opts, ms: u64, dir: PathBuf) -> Result<(), String> {
     };
     #[cfg(not(feature = "detail-profile"))]
     if detailed { return Err("burst detail requires detail-profile build".into()); }
-    let mut m = Machine::new(o)?;
+    let mut m = Machine::new(o).map_err(|e| super::load_error(o, &e))?;
     if m.soc.board != fm1_soc::Board::Fm1 || !script_keys(&mut m) || m.soc.periph.script.is_empty() {
         return Err("burst report requires FM-1 and a nonempty FM1_BENCH_KEYS script".into());
     }
