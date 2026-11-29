@@ -25,11 +25,78 @@ impl AudioCounters {
     }
 }
 
-const HEADER: &str = "phase,wallMs,emulatedMs,queueMs,targetMs,hostUnderruns,firmwareStarvedHalves,generatedFrames,nonzeroBatches,droppedSourceFrames,outputCallbacks,outputFrames,nonzeroCallbacks,missingSourceFrames,audioErrors,guiFrames,deviceRate,deviceChannels,audioStarted,deviceOpened,audioLost,clockOffsetMs";
+/// Diagnostic modes only. The normal GUI/audio path is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    Window,
+    AudioOnly,
+    Uncapped,
+}
+impl Mode {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "window" => Some(Self::Window),
+            "audio-only" => Some(Self::AudioOnly),
+            "uncapped" => Some(Self::Uncapped),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self { Self::Window => "window", Self::AudioOnly => "audio-only", Self::Uncapped => "uncapped" }
+    }
+}
+
+// Disjoint spans on the emulation thread. Wall time includes descheduling,
+// lock waits and timer overhead. It is not the same as actual CPU time.
+#[derive(Clone, Copy)]
+pub(super) enum Phase { Pace = 0, Run, Sleep, Audio, Panel }
+#[derive(Clone, Copy, Default)]
+struct Bucket { ns: u64, calls: u64 }
+#[derive(Default)]
+pub(super) struct Timing { buckets: [Bucket; 5] }
+impl Timing {
+    pub fn record(&mut self, phase: Phase, since: Instant) {
+        let b = &mut self.buckets[phase as usize];
+        b.ns = b.ns.saturating_add(since.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        b.calls = b.calls.saturating_add(1);
+    }
+}
+
+// Windows per-thread CPU time (kernel + user), read only at report checkpoints.
+// A missing API result is represented by an empty CSV cell, not a zero.
+#[cfg(windows)]
+fn thread_cpu_ns() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime { low: u32, high: u32 }
+    impl FileTime {
+        fn ticks(&self) -> u64 { (u64::from(self.high) << 32) | u64::from(self.low) }
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadTimes(thread: isize, creation: *mut FileTime, exit: *mut FileTime,
+                          kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: the pseudo-handle is for this thread; all output pointers are
+    // valid writable FILETIME layouts. There is no handle to close.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then(|| kernel.ticks().saturating_add(user.ticks()).saturating_mul(100))
+}
+#[cfg(not(windows))]
+fn thread_cpu_ns() -> Option<u64> { None }
+
+const HEADER: &str = "phase,wallMs,emulatedMs,queueMs,targetMs,hostUnderruns,firmwareStarvedHalves,generatedFrames,nonzeroBatches,droppedSourceFrames,outputCallbacks,outputFrames,nonzeroCallbacks,missingSourceFrames,audioErrors,guiFrames,deviceRate,deviceChannels,audioStarted,deviceOpened,audioLost,clockOffsetMs,mode,paceNs,paceCalls,runNs,runCalls,sleepNs,sleepCalls,audioNs,audioCalls,panelNs,panelCalls,threadCpuNs,cpu0Instructions,cpu1Instructions";
 
 pub(super) struct Report {
     path: PathBuf,
     pub duration_ms: u64,
+    pub mode: Mode,
+    pub timing: Timing,
+    thread_start_ns: Option<u64>,
     csv: String,
     generated_frames: u64,
     nonzero_batches: u64,
@@ -37,7 +104,17 @@ pub(super) struct Report {
 }
 impl Report {
     pub fn from_env() -> Result<Option<Self>, String> {
-        let Some(path) = std::env::var_os("FM1_LIVE_REPORT") else { return Ok(None) };
+        let Some(path) = std::env::var_os("FM1_LIVE_REPORT") else {
+            if std::env::var_os("FM1_LIVE_MODE").is_some() {
+                return Err("FM1_LIVE_MODE requires FM1_LIVE_REPORT".into());
+            }
+            return Ok(None);
+        };
+        let mode = match std::env::var("FM1_LIVE_MODE") {
+            Ok(v) => Mode::parse(&v).ok_or("FM1_LIVE_MODE must be window, audio-only or uncapped")?,
+            Err(std::env::VarError::NotPresent) => Mode::Window,
+            Err(e) => return Err(e.to_string()),
+        };
         let duration_ms = match std::env::var("FM1_LIVE_MS") {
             Ok(v) => v.parse::<u64>().ok().filter(|n| (5000..=120000).contains(n)).ok_or("FM1_LIVE_MS must be 5000..120000")?,
             Err(_) => 60000,
@@ -45,12 +122,16 @@ impl Report {
         Ok(Some(Self {
             path: PathBuf::from(path),
             duration_ms,
+            mode,
+            timing: Timing::default(),
+            thread_start_ns: None,
             csv: format!("{HEADER}\n"),
             generated_frames: 0,
             nonzero_batches: 0,
             dropped_frames: 0,
         }))
     }
+    pub fn start_thread_clock(&mut self) { self.thread_start_ns = thread_cpu_ns(); }
     pub fn produced(&mut self, pcm: &[i16]) {
         self.generated_frames += (pcm.len() / 2) as u64;
         if pcm.iter().any(|&v| v != 0) { self.nonzero_batches += 1; }
@@ -60,7 +141,7 @@ impl Report {
                   audio_ok: bool, audio_lost: bool, offset_ms: f64, phase: &str) {
         let d = ring.diag.as_ref().expect("live telemetry counters");
         let queue_ms = ring.q.lock().unwrap().len() as f64 / 88.2;
-        let row = [
+        let mut row = vec![
             phase.to_owned(), start.elapsed().as_millis().to_string(), m.soc.periph.ms().to_string(),
             format!("{queue_ms:.3}"), format!("{target_ms:.3}"), ring.underruns.load(Relaxed).to_string(),
             m.soc.refill.starved.to_string(), self.generated_frames.to_string(), self.nonzero_batches.to_string(),
@@ -70,6 +151,16 @@ impl Report {
             d.channels.load(Relaxed).to_string(), (ring.started.load(Relaxed) as u8).to_string(),
             (audio_ok as u8).to_string(), (audio_lost as u8).to_string(), format!("{offset_ms:.3}"),
         ];
+        row.push(self.mode.name().to_owned());
+        for b in &self.timing.buckets {
+            row.push(b.ns.to_string());
+            row.push(b.calls.to_string());
+        }
+        let thread_cpu = self.thread_start_ns.and_then(|start|
+            thread_cpu_ns().map(|now| now.saturating_sub(start)));
+        row.push(thread_cpu.map(|ns| ns.to_string()).unwrap_or_default());
+        row.push(m.cpu.insn_count.to_string());
+        row.push(m.cpu1.as_ref().map(|c| c.insn_count).unwrap_or(0).to_string());
         debug_assert_eq!(row.len(), HEADER.split(',').count());
         writeln!(&mut self.csv, "{}", row.join(",")).unwrap();
     }
@@ -81,6 +172,20 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_modes_are_explicit() {
+        for mode in [Mode::Window, Mode::AudioOnly, Mode::Uncapped] {
+            assert_eq!(Mode::parse(mode.name()), Some(mode));
+        }
+        assert_eq!(Mode::parse(""), None);
+        assert_eq!(Mode::parse("off"), None);
+        let mut timing = Timing::default();
+        for p in [Phase::Pace, Phase::Run, Phase::Sleep, Phase::Audio, Phase::Panel] {
+            timing.record(p, Instant::now());
+        }
+        assert!(timing.buckets.iter().all(|b| b.calls == 1));
+    }
+
     #[test]
     fn counts_output_frames_and_missing_source_frames_separately() {
         let d = AudioCounters::default();

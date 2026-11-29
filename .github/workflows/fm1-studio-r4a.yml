@@ -1,0 +1,86 @@
+name: FM1 Studio R4A Live Gap Isolation
+on:
+  push:
+    branches: ['research/performance-r4a-live-gap']
+    paths:
+      - '.github/workflows/fm1-studio-r4a.yml'
+      - 'tools/Run-FM1-R4A.*'
+      - 'crates/fm1-live/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test live telemetry and native frontend
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and stage
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/
+          Copy-Item tools/Run-FM1-R4A.ps1, tools/Run-FM1-R4A.bat, docs/fm1-studio-r4a.md, LICENSE stage/
+          Add-Content stage/BUILD.txt "FM1 Studio R4A; source commit $env:GITHUB_SHA"
+      - name: Verify unchanged headless reference audio
+        shell: powershell
+        run: |
+          & ./tools/fm1-studio-diagnostic.ps1 -Emulator ./stage/fm1-live.exe -Output "$env:RUNNER_TEMP\fm1-r4a-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware" -Rounds 1 -Mode Performance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $golden=@{
+            'r1-dx240-idle'='4e585420f3403e67c9fb8768ca766b3228e34122b58ce9983e9bc3a328ea9887'
+            'r1-dx240-play'='caf905970de85b21228a0e4d1a73804aba215e6222384919e50b7bbfbbfa1669'
+            'r1-felucca240-note'='6fc4b8019b5e5b18d29a6759f8702e6885770a8c38208f01484f28c6a1fcd34b'
+          }
+          $rows=@(Import-Csv "$env:RUNNER_TEMP\fm1-r4a-smoke\summary.csv")
+          if ($rows.Count -ne 3) { throw 'Expected three reference cases' }
+          foreach ($r in $rows) {
+            if ($r.status -ne 'ok' -or $r.starvedHalves -ne '0' -or $r.audioSHA256 -ne $golden[$r.name]) { throw "Reference failure: $($r.name)" }
+          }
+      - name: Exercise uncapped diagnostics without a device or GUI
+        shell: powershell
+        run: |
+          $report = "$env:RUNNER_TEMP\fm1-r4a-smoke\uncapped.live.csv"
+          $env:FM1_LIVE_REPORT = $report
+          $env:FM1_LIVE_MODE = 'uncapped'
+          $env:FM1_LIVE_MS = '5000'
+          $env:FM1_BENCH_KEYS = '3000:PLAY,3120:PLAY^'
+          try {
+            & ./stage/fm1-live.exe --fwsc "$env:RUNNER_TEMP\fm1-diagnostic-firmware\386dx-2.0.fwsc" --mhz 240 --midi none --map none --latency 80
+            if ($LASTEXITCODE -ne 0) { throw "Uncapped diagnostic failed: $LASTEXITCODE" }
+            $rows = @(Import-Csv -LiteralPath $report)
+            if ($rows.Count -lt 2) { throw 'Missing time series' }
+            $last = $rows[-1]
+            if ($last.phase -ne 'completed' -or $last.mode -ne 'uncapped' -or [long]$last.wallMs -lt 5000 -or [long]$last.runCalls -le 0 -or [long]$last.runNs -le 0 -or $last.deviceOpened -ne '0' -or [long]$last.guiFrames -ne 0 -or [long]$last.sleepCalls -ne 0) { throw 'Invalid uncapped diagnostic report' }
+          } finally {
+            Remove-Item Env:FM1_LIVE_REPORT,Env:FM1_LIVE_MODE,Env:FM1_LIVE_MS,Env:FM1_BENCH_KEYS -ErrorAction SilentlyContinue
+          }
+      - name: Parse live harness syntax on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./stage/Run-FM1-R4A.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Format-List; throw 'Live harness parse error' }
+      - name: Upload reference logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-R4A-CI-Results
+          path: ${{ runner.temp }}/fm1-r4a-smoke/
+          if-no-files-found: warn
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-R4A-LiveGap-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30

@@ -1798,6 +1798,8 @@ fn main() {
         std::process::exit(2);
     });
     let live_diagnostic = live_report.is_some();
+    let live_mode = live_report.as_ref().map_or(live_report::Mode::Window, |d| d.mode);
+    if live_diagnostic { eprintln!("live diagnostics mode: {}", live_mode.name()); }
     if live_diagnostic {
         if o.exclusive || o.flash.is_some() || o.usb || o.midi != "none" || m.soc.board != fm1_soc::Board::Fm1 {
             eprintln!("live diagnostics require FM-1, shared output, --midi none, no --flash or --usb");
@@ -1831,7 +1833,7 @@ fn main() {
         }
         false
     };
-    let _stream = if exclusive_on {
+    let _stream = if exclusive_on || live_mode == live_report::Mode::Uncapped {
         None
     } else {
         match start_audio(ring.clone(), o.buffer) {
@@ -1892,6 +1894,7 @@ fn main() {
             let mut audio_lost = false;
             let mut finish_reason = "closed";
             if let Some(d) = live_report.as_mut() {
+                d.start_thread_clock();
                 d.sample(&m, &ring, start, target.ms, audio_ok, audio_lost, offset_ms, "start");
             }
             while !quit.load(Ordering::Relaxed) {
@@ -1899,6 +1902,7 @@ fn main() {
                     finish_reason = "completed";
                     break;
                 }
+                let pace_start = live_report.as_ref().map(|_| Instant::now());
                 while let Ok(a) = rx.try_recv() {
                     m.soc.periph.apply(&a);
                 }
@@ -1921,22 +1925,37 @@ fn main() {
                     audio_lost = true;
                     offset_ms = start.elapsed().as_secs_f64() * 1000.0 - emu_ms;
                 }
-                let behind = if audio_ok && !audio_lost && m.soc.periph.audio_halves > 0 {
+                let behind = if live_mode == live_report::Mode::Uncapped {
+                    true // diagnostic only: same 20k budget, no pacing or output device
+                } else if audio_ok && !audio_lost && m.soc.periph.audio_halves > 0 {
                     buffered < target.ms
                 } else {
                     emu_ms < real + LEAD_MS
                 };
+                if let (Some(d), Some(t)) = (live_report.as_mut(), pace_start) {
+                    d.timing.record(live_report::Phase::Pace, t);
+                }
                 if behind {
-                    if let Err(e) = m.run(20_000) {
+                    let t = live_report.as_ref().map(|_| Instant::now());
+                    let result = m.run(20_000);
+                    if let (Some(d), Some(t)) = (live_report.as_mut(), t) {
+                        d.timing.record(live_report::Phase::Run, t);
+                    }
+                    if let Err(e) = result {
                         *status.lock().unwrap() = format!("halted: {e}");
                         halted(&e);
                         finish_reason = "halted";
                         break;
                     }
                 } else {
+                    let t = live_report.as_ref().map(|_| Instant::now());
                     std::thread::sleep(Duration::from_millis(1));
+                    if let (Some(d), Some(t)) = (live_report.as_mut(), t) {
+                        d.timing.record(live_report::Phase::Sleep, t);
+                    }
                 }
                 if !m.soc.periph.audio.is_empty() {
+                    let t = live_report.as_ref().map(|_| Instant::now());
                     if let Some(d) = live_report.as_mut() {
                         d.produced(&m.soc.periph.audio);
                     }
@@ -1962,8 +1981,13 @@ fn main() {
                         if let Some(d) = live_report.as_mut() { d.dropped_frames += (extra / 2) as u64; }
                         q.drain(..extra);
                     }
+                    drop(q);
+                    if let (Some(d), Some(t)) = (live_report.as_mut(), t) {
+                        d.timing.record(live_report::Phase::Audio, t);
+                    }
                 }
                 if last_lcd.elapsed() >= Duration::from_millis(16) {
+                    let t = live_report.as_ref().map(|_| Instant::now());
                     lcd.lock().unwrap().copy_from_slice(&m.soc.lcd.fb);
                     if m.soc.board == fm1_soc::Board::Smk37 {
                         let mut l = [0f32; 41];
@@ -1974,6 +1998,9 @@ fn main() {
                         *leds.lock().unwrap() = m.soc.periph.led_shown();
                     }
                     last_lcd = Instant::now();
+                    if let (Some(d), Some(t)) = (live_report.as_mut(), t) {
+                        d.timing.record(live_report::Phase::Panel, t);
+                    }
                 }
                 if last_stat.elapsed() >= Duration::from_millis(500) {
                     let e = m.soc.periph.ms();
@@ -2004,6 +2031,12 @@ fn main() {
         })
     };
 
+    if live_mode != live_report::Mode::Window {
+        // Keep the shared audio stream, input senders and LCD snapshots alive.
+        // In these opt-in modes, the report duration ends the emulation thread.
+        if emu.join().is_err() { std::process::exit(1); }
+        return;
+    }
     if board == fm1_soc::Board::Smk37 {
         window_smk(&o, &tx, &lcd, &leds, &pads, &status);
         quit.store(true, Ordering::Relaxed);
