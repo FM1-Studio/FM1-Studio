@@ -1,0 +1,55 @@
+name: FM1 Studio R5B Generic vs x86-64-v3 PGO
+on:
+  push:
+    branches: ['research/performance-r5b-pgo-v3']
+    paths:
+      - '.github/workflows/fm1-studio-r5b.yml'
+      - 'tools/Build-FM1-R5B-PGO.ps1'
+      - 'tools/fm1-x64-v3-check.rs'
+      - 'tools/Run-FM1-R5B-*'
+      - 'docs/fm1-studio-r5b.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build default and v3 PGO releases from identical source
+        shell: pwsh
+        run: |
+          & ./tools/Build-FM1-R5B-PGO.ps1
+      - name: Stage portable A-B tools
+        shell: pwsh
+        run: |
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-R5B-Live.ps1, tools/Run-FM1-R5B-Live.bat, tools/Run-FM1-R5B-Headless.ps1, tools/Run-FM1-R5B-Headless.bat, tools/Run-FM1-Listening.bat, docs/fm1-studio-r5b.md, LICENSE stage/
+      - name: Windows PowerShell 5.1 exact PCM gate
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-R5B-Headless.ps1 -Output "$env:RUNNER_TEMP\fm1-r5b-gate" -FirmwareDir "$env:RUNNER_TEMP\fm1-r5b\firmware" -Rounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Parse live A-B harness syntax
+        shell: powershell
+        run: |
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./stage/Run-FM1-R5B-Live.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Format-List; throw 'Live harness parse error' }
+      - name: Upload training and correctness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-R5B-CI-Results
+          path: |
+            ${{ runner.temp }}/fm1-r5b/logs/
+            ${{ runner.temp }}/fm1-r5b-gate/
+            stage/BUILD.json
+          if-no-files-found: warn
+      - name: Upload portable A-B package only after exactness gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-R5B-PGO-v3-AB-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30
