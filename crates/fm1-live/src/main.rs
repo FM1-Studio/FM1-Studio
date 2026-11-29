@@ -52,6 +52,7 @@ mod panel;
 mod wav;
 mod panel_smk;
 mod live_report;
+mod burst_report;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -615,6 +616,13 @@ fn load_error(o: &Opts, e: &std::io::Error) -> String {
 }
 
 fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
+    if let Some(dir) = std::env::var_os("FM1_BENCH_BURST_DIR") {
+        if let Err(e) = burst_report::run(o, ms, std::path::PathBuf::from(dir)) {
+            eprintln!("burst diagnostic: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut m = match Machine::new(o) {
         Ok(m) => m,
         Err(e) => { eprintln!("{}", load_error(o, &e)); std::process::exit(1); },

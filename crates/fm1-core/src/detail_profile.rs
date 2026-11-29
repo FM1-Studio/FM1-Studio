@@ -62,6 +62,8 @@ struct Emission {
 #[derive(Default)]
 struct Profile {
     active: bool,
+    collect_emission: bool,
+    helper_samples: BTreeMap<(u32, String, u32), Bucket>,
     buckets: [[Bucket; REGIONS]; 2],
     entry_pcs: BTreeMap<(u32, u32), Bucket>,
     emitted: Vec<Emission>,
@@ -80,6 +82,7 @@ pub fn prepare() {
     }).collect();
     baseline.sort_unstable();
     PROFILE.with(|p| *p.borrow_mut() = Some(Profile {
+        collect_emission: true,
         clock_median_ns: baseline[baseline.len() / 2],
         ..Profile::default()
     }));
@@ -91,14 +94,20 @@ pub fn start() {
             p.active = true;
             p.buckets = [[Bucket::default(); REGIONS]; 2];
             p.entry_pcs.clear();
+            p.helper_samples.clear();
         }
     });
+}
+/// Reset timing and counters for one guest window without retaining static emission metadata.
+pub fn start_window() {
+    PROFILE.with(|p| *p.borrow_mut() = Some(Profile { active: true, ..Profile::default() }));
 }
 pub(crate) struct Span {
     start: Instant,
     core: u32,
     region: Region,
     pc: u32,
+    helper: Option<crate::Fast>,
 }
 #[inline]
 pub(crate) fn span(core: u32, region: Region, pc: u32) -> Option<Span> {
@@ -112,7 +121,22 @@ pub(crate) fn span(core: u32, region: Region, pc: u32) -> Option<Span> {
             0x2545_f491_4f6c_dd1d ^ ((core_index * REGIONS + r + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         )
     });
-    selected.then(|| Span { start: Instant::now(), core: core_index as u32, region, pc })
+    selected.then(|| Span { start: Instant::now(), core: core_index as u32, region, pc, helper: None })
+}
+/// next_pc is the compiler-supplied fall-through address, not the sampled current PC.
+pub(crate) fn helper_span(core: u32, region: Region, next_pc: u32, op: &crate::Fast) -> Option<Span> {
+    let mut s = span(core, region, next_pc)?;
+    s.helper = Some(*op);
+    Some(s)
+}
+fn helper_kind(op: crate::Fast) -> String {
+    match op {
+        crate::Fast::Raw { route: 21, raw } => format!("Raw21_{:02x}", raw & 0xff),
+        crate::Fast::Raw { route, .. } => format!("Raw{route}"),
+        crate::Fast::Div { k, .. } => format!("Div{k}"),
+        crate::Fast::Un { k, .. } => format!("Un{k}"),
+        _ => format!("{op:?}").split([' ', '{']).next().unwrap().to_owned(),
+    }
 }
 impl Drop for Span {
     fn drop(&mut self) {
@@ -122,6 +146,9 @@ impl Drop for Span {
                 p.buckets[self.core as usize][self.region as usize].add(ns);
                 if self.region == Region::JitRun {
                     p.entry_pcs.entry((self.core, self.pc)).or_default().add(ns);
+                }
+                if let Some(op) = self.helper {
+                    p.helper_samples.entry((self.core, helper_kind(op), self.pc)).or_default().add(ns);
                 }
             }
         });
@@ -133,7 +160,7 @@ impl Drop for Span {
 pub(crate) fn emission(pc: u32, stops: bool, probe_copy: bool, guest_insns: u32, bytes: usize, traffic: Traffic) {
     PROFILE.with(|p| {
         if let Some(p) = p.borrow_mut().as_mut() {
-            p.emitted.push(Emission { pc, stops, probe_copy, guest_insns, bytes, traffic });
+            if p.collect_emission { p.emitted.push(Emission { pc, stops, probe_copy, guest_insns, bytes, traffic }); }
         }
     });
 }
@@ -161,6 +188,13 @@ pub fn finish_json(start_ms: u64, end_ms: u64) -> Option<String> {
             comma, core, pc, b.samples, b.ns).unwrap();
         comma = ",";
     }
+    s.push_str("],\"helperSamples\":[");
+    comma = "";
+    for ((core, kind, next_pc), b) in p.helper_samples {
+        write!(s, "{}{{\"core\":{},\"kind\":{:?},\"nextPc\":{},\"samples\":{},\"sampleNs\":{}}}",
+            comma, core, kind, next_pc, b.samples, b.ns).unwrap();
+        comma = ",";
+    }
     s.push_str("],\"emittedPrefixes\":[");
     comma = "";
     for e in p.emitted {
@@ -177,6 +211,27 @@ pub fn finish_json(start_ms: u64, end_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn burst_window_samples_helper_types_and_resets() {
+        start_window();
+        emission(2, false, false, 1, 42, Traffic::default());
+        let op = crate::Fast::Raw { route: 21, raw: 0xe1f8 };
+        for _ in 0..65536 {
+            let _span = helper_span(1, Region::OpHelper, 0x02000004, &op);
+        }
+        PROFILE.with(|p| {
+            let p = p.borrow();
+            let p = p.as_ref().unwrap();
+            assert!(p.emitted.is_empty());
+            let bucket = p.helper_samples.get(&(1, "Raw21_f8".to_owned(), 0x02000004)).unwrap();
+            assert_eq!(bucket.samples, p.buckets[1][Region::OpHelper as usize].samples);
+            assert!((120..400).contains(&bucket.samples));
+        });
+        assert!(finish_json(1000, 1250).unwrap().contains("\"kind\":\"Raw21_f8\""));
+        start_window();
+        assert!(finish_json(1250, 1500).unwrap().contains("\"helperSamples\":[]"));
+    }
+
     #[test]
     fn scoped_profile_counts_calls_and_retains_warmup_emission() {
         assert!(finish_json(0, 0).is_none());

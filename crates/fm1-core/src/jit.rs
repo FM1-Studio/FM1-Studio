@@ -634,7 +634,7 @@ fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next
     // SAFETY: as h_read; `op` points at a Fast the Jit keeps unchanged as long as this code (`Kept`).
     let ctx = unsafe { &mut *ctx };
     #[cfg(feature = "detail-profile")]
-    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::OpHelper, 0);
+    let _span = crate::detail_profile::helper_span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::OpHelper, next_pc, unsafe { &*op });
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let cpu = unsafe { &mut *ctx.cpu };
     unsafe { sync(ctx, bus, idx) };
