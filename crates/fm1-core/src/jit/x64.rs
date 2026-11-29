@@ -1,6 +1,6 @@
 //! x86-64 code for a block prefix: the AArch64 compiler's plan (jit.rs) for prefixes, chains,
-//! RAM guards and a runner's stops, with the System V calling convention (Linux, and Windows too:
-//! jit.rs declares the entry and the helpers `extern "sysv64"`). Not op for op: a guest register
+//! RAM guards and a runner's stops. Normally System V; R7A optionally uses
+//! the native Windows x64 ABI at entry and every helper boundary. Not op for op: a guest register
 //! is read and written in the Cpu at each use (jit.rs keeps them in host registers within a
 //! block, its `RegCache`), and `Un`, `Div`, the pair loads and stores, `sti` / `cli` and the
 //! byte reversals, which jit.rs has code for, go through the interpreter's executor here.
@@ -27,13 +27,23 @@ const RAM: Reg = R12;
 const XIP: Reg = R13;
 const DONE: Reg = R14;
 const FLAGS: Reg = R15;
-// frame slots
-const LIMIT: i32 = 0;
-const KEEP: i32 = 8;
-const KEEP2: i32 = 16;
+// All chained bodies share one ABI and frame. Win64 reserves 32 bytes
+// of outgoing shadow space and 8 bytes for the fifth helper argument.
+// The original four locals follow; none overlaps a callee-owned slot.
+use super::WIN64_JIT_ABI;
+const LOCAL_BASE: i32 = if WIN64_JIT_ABI { 40 } else { 0 };
+const LIMIT: i32 = LOCAL_BASE;
+const KEEP: i32 = LOCAL_BASE + 8;
+const KEEP2: i32 = LOCAL_BASE + 16;
 /// a probe copy's stop: the index of the instruction at the stop pc (`emit_ops`)
-const STOPI: i32 = 24;
-const FRAME: u8 = 40;
+const STOPI: i32 = LOCAL_BASE + 24;
+const FRAME: u8 = if WIN64_JIT_ABI { 72 } else { 40 };
+const SAVED_BYTES: i32 = if WIN64_JIT_ABI { 64 } else { 48 };
+// Stack at entry: return address, four home slots, arg5, arg6.
+// Offsets from the current aligned rsp after eight pushes and allocation.
+const WIN_ARG5: i32 = FRAME as i32 + SAVED_BYTES + 40;
+const WIN_ARG6: i32 = WIN_ARG5 + 8;
+const _: () = assert!(FRAME as i32 >= STOPI + 4 && FRAME % 16 == 8);
 
 // R6A: static per-span mapping into four volatile host GPRs. The allowlist
 // below is deliberately restricted to emitters that do not touch these
@@ -520,9 +530,22 @@ impl Gen<'_> {
             }
         }
     }
-    fn call(&mut self, f: u64) {
+    fn call(&mut self, f: u64, argc: u8) {
         #[cfg(feature = "detail-profile")]
         { self.traffic.helper_sites += 1; }
+        // Emitters prepare the existing logical argument registers:
+        // rdi, rsi, rdx, rcx, r8. Move in reverse order to avoid overwriting
+        // live arguments. h_write's width is the sole fifth argument.
+        // Cache slow paths already write back BEFORE argument setup and
+        // reload AFTER the call. R8/R9 remain volatile under both ABIs.
+        if WIN64_JIT_ABI {
+            debug_assert!((1..=5).contains(&argc));
+            if argc >= 5 { self.a.st(m(RSP, 32), R8); }
+            if argc >= 4 { self.a.mov_rr64(R9, RCX); }
+            if argc >= 3 { self.a.mov_rr64(R8, RDX); }
+            if argc >= 2 { self.a.mov_rr64(RDX, RSI); }
+            self.a.mov_rr64(RCX, RDI);
+        }
         self.a.mov_ri64(R11, f);
         self.a.call_r(R11);
     }
@@ -622,7 +645,7 @@ impl Gen<'_> {
         self.a.mov_rr64(RDI, CTX);
         self.idx(RDX, idx);
         self.a.mov_ri(RCX, w as u32);
-        self.call(self.h_read);
+        self.call(self.h_read, 4);
         #[cfg(feature = "x64-register-cache")]
         self.cache_reload();
         match (w, signed) {
@@ -666,7 +689,7 @@ impl Gen<'_> {
         self.a.mov_rr64(RDI, CTX);
         self.idx(RCX, idx);
         self.a.mov_ri(R8, w as u32);
-        self.call(self.h_write);
+        self.call(self.h_write, 5);
         #[cfg(feature = "x64-register-cache")]
         self.cache_reload();
         self.a.bind(done);
@@ -842,7 +865,7 @@ impl Gen<'_> {
         self.a.test_rr64(R11, R11);
         self.a.jcc(Cc::E, go);
         self.a.mov_rr64(RDI, CTX);
-        self.call(self.h_pair);
+        self.call(self.h_pair, 1);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, go);
         self.rest(rest);
@@ -1429,7 +1452,7 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             let flags = m(CPU, std::mem::offset_of!(crate::Cpu, flags) as i32);
             g.a.mov_rr64(RDI, CTX);
             g.idx(RSI, idx);
-            g.call(super::h_native_pair_shift_boundary::<B> as *const () as u64);
+            g.call(super::h_native_pair_shift_boundary::<B> as *const () as u64, 2);
             // The register array is contiguous, little endian, and x64 permits
             // an unaligned 64-bit access to the two u32 elements.
             #[cfg(feature = "detail-profile")]
@@ -1494,7 +1517,7 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.a.mov_ri64(RSI, p as u64);
             g.idx(RDX, idx);
             g.a.mov_ri(RCX, next_pc);
-            g.call(op_helper::<B>(&other, profile));
+            g.call(op_helper::<B>(&other, profile), 4);
             let fall = g.a.label();
             g.a.bt64(RAX, 32); // bit 32: jumped (target in eax)
             g.a.jcc(Cc::Ae, fall);
@@ -1633,19 +1656,34 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
         && ops.iter().all(|o| !o.glue && !o.pair_head && !matches!(o.fast, Fast::Swap { .. } | Fast::IfBlk { has_else: true, .. }))
         && (ops.len() < 32 || ops.last().is_some_and(|o| o.fast.may_jump()));
     let probe_l = probe_ok.then(|| g.a.label());
-    // prologue (entry from Rust: rdi cpu, rsi ctx, rdx ram, rcx xip, r8d limit, r9 code flags);
-    // chained blocks enter at the body. Six pushes and the frame keep rsp 16-byte aligned for
-    // the helper calls.
+    // Six SysV or eight Win64 nonvolatile GPRs. The x64 emitter uses only
+    // XMM0/XMM1 (volatile under both), and native-ABI Rust helpers preserve
+    // every additional Win64 nonvolatile register themselves. No XMM6-15
+    // save/restore is required at the generated-code boundary.
     for r in [RBX, RBP, R12, R13, R14, R15] {
         g.a.push(r);
     }
+    if WIN64_JIT_ABI {
+        g.a.push(RDI);
+        g.a.push(RSI);
+    }
     g.a.alu_ri64(Alu::Sub, RSP, FRAME as i8);
-    g.a.mov_rr64(CPU, RDI);
-    g.a.mov_rr64(CTX, RSI);
-    g.a.mov_rr64(RAM, RDX);
-    g.a.mov_rr64(XIP, RCX);
-    g.a.st(m(RSP, LIMIT), R8);
-    g.a.mov_rr64(FLAGS, R9);
+    if WIN64_JIT_ABI {
+        g.a.mov_rr64(CPU, RCX);
+        g.a.mov_rr64(CTX, RDX);
+        g.a.mov_rr64(RAM, R8);
+        g.a.mov_rr64(XIP, R9);
+        g.a.ld(R10, m(RSP, WIN_ARG5));
+        g.a.st(m(RSP, LIMIT), R10);
+        g.a.ld64(FLAGS, m(RSP, WIN_ARG6));
+    } else {
+        g.a.mov_rr64(CPU, RDI);
+        g.a.mov_rr64(CTX, RSI);
+        g.a.mov_rr64(RAM, RDX);
+        g.a.mov_rr64(XIP, RCX);
+        g.a.st(m(RSP, LIMIT), R8);
+        g.a.mov_rr64(FLAGS, R9);
+    }
     g.a.mov_ri(DONE, 0);
     let body = g.a.here();
     if probe_ok {
@@ -1724,7 +1762,7 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
         g.a.cmp_rm64(R11, m(RSI, 0));
         g.a.jcc(Cc::E, valid);
         g.a.mov_rr64(RDI, CTX);
-        g.call(h_ram_ok::<B> as *const () as u64);
+        g.call(h_ram_ok::<B> as *const () as u64, 2);
         g.a.test_rr(RAX, RAX);
         g.a.jcc(Cc::Ne, valid);
         g.exit_imm(pc0, 0);
@@ -1761,6 +1799,10 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
     }
     g.a.bind(exit);
     g.a.alu_ri64(Alu::Add, RSP, FRAME as i8);
+    if WIN64_JIT_ABI {
+        g.a.pop(RSI);
+        g.a.pop(RDI);
+    }
     for r in [R15, R14, R13, R12, RBP, RBX] {
         g.a.pop(r);
     }

@@ -23,3 +23,6 @@ x64-register-cache = []
 
 # Experimental direct use of cached host registers in the x64 ALU.
 x64-direct-cache-alu = ["x64-register-cache"]
+
+# Experimental native Windows x64 ABI across JIT entry and helper calls.
+x64-win64-jit-abi = []

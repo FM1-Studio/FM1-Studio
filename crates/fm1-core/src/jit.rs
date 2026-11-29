@@ -561,18 +561,20 @@ pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, me
 
 // ------------------------------------------------------------------ helpers called from generated code
 
-// The generated code's calling convention, for its entry and the helpers it calls: the host's C
-// one, except on x86-64, where it is System V everywhere (on Windows too, so jit/x64.rs has one
-// register plan; Rust saves what Win64 would want kept around the call into it).
+// R7A: opt in to the platform ABI for BOTH directions across the x64
+// JIT boundary on Windows. Do not mix entry, helper and generated frame ABIs.
+// Other hosts and the control retain their existing conventions.
 #[cfg(target_arch = "x86_64")]
+const WIN64_JIT_ABI: bool = cfg!(all(target_os = "windows", feature = "x64-win64-jit-abi"));
+#[cfg(all(target_arch = "x86_64", not(all(target_os = "windows", feature = "x64-win64-jit-abi"))))]
 type CodeFn = extern "sysv64" fn(*mut Cpu, *mut Ctx, *mut u8, *const u8, u32, *const u8) -> u32;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(not(target_arch = "x86_64"), all(target_arch = "x86_64", target_os = "windows", feature = "x64-win64-jit-abi")))]
 type CodeFn = extern "C" fn(*mut Cpu, *mut Ctx, *mut u8, *const u8, u32, *const u8) -> u32;
 macro_rules! code_abi {
     ($(#[$m:meta])* fn $($rest:tt)*) => {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(all(target_os = "windows", feature = "x64-win64-jit-abi"))))]
         $(#[$m])* extern "sysv64" fn $($rest)*
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(not(target_arch = "x86_64"), all(target_arch = "x86_64", target_os = "windows", feature = "x64-win64-jit-abi")))]
         $(#[$m])* extern "C" fn $($rest)*
     };
 }
@@ -2774,7 +2776,10 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", feature = "special-pair-helpers"))]
     #[test]
     fn specialized_pair_helpers_match_generic() {
+        #[cfg(all(target_arch = "x86_64", not(all(target_os = "windows", feature = "x64-win64-jit-abi"))))]
         type Helper = extern "sysv64" fn(*mut Ctx, *const Fast, u32, u32) -> u64;
+        #[cfg(all(target_arch = "x86_64", target_os = "windows", feature = "x64-win64-jit-abi"))]
+        type Helper = extern "C" fn(*mut Ctx, *const Fast, u32, u32) -> u64;
         fn invoke(f: Fast, regs: [u32;16], sp: u32, flags: u32, stopped: bool, specialized: bool) -> ([u32;16],u32,u32,u32,u32,u32,u64,Vec<u8>,u64,bool) {
             let mut cpu = Cpu::new(0);
             cpu.regs = regs; cpu.sp = sp; cpu.flags = flags;
@@ -3060,6 +3065,63 @@ mod tests {
                     assert_eq!(actual.regs,expected.regs,
                                "{f:?} pattern={pattern} seed={seed:08x}");
                 }
+            }
+        }
+    }
+
+    // R7A: actual generated entry, all three slow-store width arguments
+    // (the fifth Win64 argument), a code-flag lookup (sixth entry argument),
+    // an insufficient fifth entry argument (limit), and a linked body that
+    // shares the original stack frame. Also exercises live register-cache
+    // values across helper calls. This test runs in both ABI configurations.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn native_entry_and_helper_abi_across_linked_blocks() {
+        let pc = 0x0200_0000;
+        let mut bus = Memory::new();
+        bus.quiet = true;
+        bus.flags[76 / 4] = 0;
+        bus.data.fill(0xaa);
+        let mem = bus.jit_mem().unwrap();
+        let mut j = Jit::new(false).unwrap();
+        let a = [
+            op(Fast::MovI { d: 0, v: 0x4433_2211 }),
+            op(Fast::St { s: 0, b: Base::Reg(8), off: 0, w: 1 }),
+            op(Fast::St { s: 0, b: Base::Reg(8), off: 4, w: 2 }),
+            op(Fast::St { s: 0, b: Base::Reg(8), off: 8, w: 4 }),
+            op(Fast::Goto { target: pc + 32 }),
+        ];
+        let b = [
+            op(Fast::St { s: 0, b: Base::Reg(8), off: 12, w: 4 }),
+            op(Fast::Ld { d: 1, b: Base::Reg(8), off: 0, w: 1, signed: false }),
+            op(Fast::Ld { d: 2, b: Base::Reg(8), off: 4, w: 2, signed: false }),
+            op(Fast::Ld { d: 3, b: Base::Reg(8), off: 8, w: 4, signed: false }),
+            op(Fast::Nop),
+        ];
+        let code = hot(&mut j, 0, pc, &a, &mem);
+        hot(&mut j, 1, pc + 32, &b, &mem);
+        let mut cpu = Cpu::new(pc);
+        cpu.regs[8] = 64;
+        let reject = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 4, false) };
+        assert_eq!(reject, (0, std::ptr::null_mut(), false));
+        assert!(bus.data.iter().all(|&x| x == 0xaa));
+        let (k, slot, stop) = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 5, false) };
+        assert_eq!((k, cpu.pc, stop), (5, pc + 32, false));
+        assert!(!slot.is_null());
+        unsafe { link(slot, j.body(1).unwrap()); }
+        for extra in [0, 1] {
+            for _ in 0..128 {
+                cpu.pc = pc;
+                cpu.regs.fill(0);
+                cpu.regs[8] = 64;
+                bus.data.fill(0xaa);
+                let (k, _, stop) = unsafe { run(code, &mut cpu, &mut bus, &mem, extra, 10, false) };
+                assert_eq!((k, cpu.pc, stop), (10, pc + 42, false));
+                assert_eq!(&cpu.regs[..4], &[0x4433_2211, 0x11, 0x2211, 0x4433_2211]);
+                assert_eq!(&bus.data[64..80], &[
+                    0x11,0xaa,0xaa,0xaa, 0x11,0x22,0xaa,0xaa,
+                    0x11,0x22,0x33,0x44, 0x11,0x22,0x33,0x44,
+                ]);
             }
         }
     }
