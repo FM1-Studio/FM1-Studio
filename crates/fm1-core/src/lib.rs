@@ -716,11 +716,29 @@ impl Cpu {
                 sync!();
                 return Ok((n, false));
             }
-            let blk = match self.block_at(bus, pc) {
-                Ok(b) => b,
-                Err(e) => {
-                    sync!();
-                    return Err(e);
+            // R6D: on core 1, use stable XIP dispatch metadata when the
+            // original block-map entry and compiled prefix are still valid.
+            // RAM, careful constructs, PC guard failures and non-JIT runs
+            // use the authoritative path. No timing or exit rule is changed.
+            #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+            let hot = if self.core_id == 1 && self.jit_on && jit_mem.is_some()
+                && !outside && !careful
+            {
+                self.jit.as_ref().and_then(|j| j.xip_dispatch(pc))
+            } else { None };
+            #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+            let cached_block = hot.map(|e| (e.id, e.block.start, e.block.ops as u32));
+            #[cfg(not(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache")))]
+            let cached_block: Option<(usize, u32, u32)> = None;
+            let blk = if let Some(b) = cached_block {
+                Some(b)
+            } else {
+                match self.block_at(bus, pc) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        sync!();
+                        return Err(e);
+                    }
                 }
             };
             let Some((id, start, len)) = blk else {
@@ -734,6 +752,13 @@ impl Cpu {
             // (a stretch: a runner's call begins here)
             let at_call = !stretch || n == bound;
             if stretch && n == bound {
+                #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+                let (to, all) = if let Some(e) = hot {
+                    self.block_probe_span_for(e.block, self.stop_pc)
+                } else {
+                    self.block_probe_span(id, self.stop_pc)
+                };
+                #[cfg(not(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache")))]
                 let (to, all) = self.block_probe_span(id, self.stop_pc);
                 bound = n + to;
                 whole = all;
@@ -791,7 +816,14 @@ impl Cpu {
                         });
                         self.jit_refused = self.jit.is_none();
                     }
-                    let code = if let Some(cached) = self.jit.as_ref().and_then(|j| j.cached_entry(id, inside)) {
+                    #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+                    let cached_dispatch = match hot {
+                        Some(e) => Some(e.plain),
+                        None => self.jit.as_ref().and_then(|j| j.cached_entry(id, inside)),
+                    };
+                    #[cfg(not(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache")))]
+                    let cached_dispatch = self.jit.as_ref().and_then(|j| j.cached_entry(id, inside));
+                    let code = if let Some(cached) = cached_dispatch {
                         cached
                     } else if self.jit.is_some() {
                         // (a block about to be compiled that ends in an if-else block: its then-part)
@@ -809,6 +841,18 @@ impl Cpu {
                     } else {
                         None
                     };
+                    #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+                    if hot.is_none() && self.core_id == 1 && !inside
+                        && (0x0200_0000..0x0400_0000).contains(&pc)
+                        // then_of may have built other blocks, including one
+                        // aliasing this bmap slot: only remember its CURRENT id.
+                        && self.bmap.get(icache_slot(pc)).copied() == Some(id as u32 + 1)
+                    {
+                        let block = self.blocks[id];
+                        if let Some(j) = self.jit.as_mut() {
+                            j.remember_xip_dispatch(id, block);
+                        }
+                    }
                     let code = code.filter(|p| !inside || self.prefix_inside(pc, p.end));
                     if let Some(jit::Prefix { code, insns, end, whole: compiled_whole, .. }) = code {
                         // (the code checks itself that its ticks fall before anything is due)
@@ -1175,7 +1219,11 @@ impl Cpu {
     /// nearly every block a stretch runs): then all of its instructions come before `stop`.
     #[inline]
     fn block_probe_span(&self, id: usize, stop: u32) -> (u32, bool) {
-        let block = self.blocks[id];
+        self.block_probe_span_for(self.blocks[id], stop)
+    }
+
+    #[inline]
+    fn block_probe_span_for(&self, block: Block, stop: u32) -> (u32, bool) {
         let offset = stop.wrapping_sub(block.pc);
         if offset == 0 || offset >= block.bytes as u32 {
             return (block.instructions as u32, true);
@@ -1475,6 +1523,10 @@ impl Cpu {
             self.bver.push(bus.code_writes().unwrap_or(u64::MAX));
         }
         let slot = icache_slot(pc);
+        #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+        if let Some(j) = self.jit.as_mut() {
+            j.invalidate_xip_dispatch(pc);
+        }
         self.bmap[slot] = self.blocks.len() as u32;
         Ok(if len == 0 { None } else { Some((self.blocks.len() - 1, start, len)) })
     }
@@ -7225,6 +7277,82 @@ mod tests {
             }
             assert!(inside > 5000, "compiled code ran {inside} instructions inside ({setup:?})");
         }
+    }
+
+    // R6D: run actual generated code with the same test firmware, random
+    // budgets and runner-stretch state. Clocked's loop has no cnum op, so
+    // core_id=0 is an uncached control for core_id=1; both use the same JIT.
+    #[cfg(all(native_jit, target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+    #[test]
+    fn xip_dispatch_cache_matches_uncached_runner_and_invalidates() {
+        let pc = 0x0200_0000;
+        let alias = pc + (2 << ICACHE_BITS);
+        let mut xip = clocked_loop(false);
+        let first = xip.clone();
+        xip.resize((alias-pc) as usize + first.len(), 0);
+        xip[(alias-pc) as usize..].copy_from_slice(&first);
+        let make_bus = || Clocked {
+            ram: vec![0; 0x1000], xip: xip.clone(), cycles: 0,
+            next_due: u64::MAX, irq: false, due_on_mmio: false, writes: 0,
+        };
+        let make_cpu = |id| {
+            let mut cpu = Cpu::new(pc);
+            cpu.core_id = id;
+            cpu.jit_on = true;
+            cpu.stop_checks = true;
+            cpu.regs[4] = 0x100;
+            cpu
+        };
+        let (mut a, mut b) = (make_cpu(0), make_cpu(1));
+        let (mut ba, mut bb) = (make_bus(), make_bus());
+        for i in 0..2000u32 {
+            let budget = if i < 128 { 9 } else { 1 + (i.wrapping_mul(73) % 192) };
+            for cpu in [&mut a, &mut b] {
+                if i >= 128 && i % 2 == 0 {
+                    cpu.stop_pc = cpu.pc;
+                    cpu.stop_io = 0;
+                    cpu.probe[..16].copy_from_slice(&cpu.regs);
+                    cpu.probe[16] = cpu.sp;
+                } else {
+                    cpu.stop_pc = 0;
+                }
+            }
+            ba.next_due = if i < 128 { u64::MAX } else { ba.cycles + 1 + (i as u64 * 137 % 240) };
+            bb.next_due = ba.next_due;
+            let r = a.run_fast(&mut ba, budget).unwrap();
+            let q = b.run_fast(&mut bb, budget).unwrap();
+            assert_eq!(r, q, "call {i}");
+            a.stop_pc = 0;
+            b.stop_pc = 0;
+            if r.0 == 0 {
+                a.step(&mut ba).unwrap();
+                b.step(&mut bb).unwrap();
+            }
+            assert_eq!((a.pc, a.regs, a.flags, a.sp, a.insn_count, a.stop_io, a.stop_rest),
+                       (b.pc, b.regs, b.flags, b.sp, b.insn_count, b.stop_io, b.stop_rest), "call {i}");
+            assert_eq!((ba.cycles, ba.irq, ba.writes, &ba.ram), (bb.cycles, bb.irq, bb.writes, &bb.ram));
+            if i == 127 {
+                assert!(b.jit.as_ref().unwrap().xip_dispatch(pc).is_some(), "warm block must be cached");
+                assert!(a.jit.as_ref().unwrap().xip_dispatch(pc).is_none());
+            }
+        }
+        // Force a lookup for the original PC (possibly evicted by another
+        // L1 entry), then an actual bmap collision, not just an L1 collision.
+        let (id, _, _) = b.block_at(&mut bb, pc).unwrap().unwrap();
+        let block = b.blocks[id];
+        b.jit.as_mut().unwrap().remember_xip_dispatch(id, block);
+        assert!(b.jit.as_ref().unwrap().xip_dispatch(pc).is_some());
+        assert_eq!(icache_slot(pc), icache_slot(alias));
+        let (new_id, _, _) = b.block_at(&mut bb, alias).unwrap().unwrap();
+        assert_ne!(id, new_id);
+        assert!(b.jit.as_ref().unwrap().xip_dispatch(pc).is_none());
+        assert!(b.jit.as_ref().unwrap().xip_dispatch(alias).is_none(), "cold block not cached");
+        // Repopulate a stable dispatch and verify Jit::reset forgets it
+        // before any code-cache address can be reused.
+        b.jit.as_mut().unwrap().remember_xip_dispatch(id, block);
+        assert!(b.jit.as_ref().unwrap().xip_dispatch(pc).is_some());
+        b.jit.as_mut().unwrap().reset();
+        assert!(b.jit.as_ref().unwrap().xip_dispatch(pc).is_none());
     }
 
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs

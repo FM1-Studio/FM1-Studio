@@ -234,6 +234,8 @@ impl Drop for CodeCache {
 
 /// JIT state kept in the Cpu.
 pub struct Jit {
+    #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+    hot_xip: Vec<Option<HotXipDispatch>>,
     cache: CodeCache,
     /// per block: runs counted until hot, then the compiled entry (or a failure)
     state: Vec<Entry>,
@@ -327,6 +329,29 @@ pub(crate) struct Prefix {
     pub whole: bool,
 }
 
+// R6D: an L1 of immutable block metadata plus stable, plain JIT dispatch.
+// Store code pointers inside Jit, under the existing cache ownership and
+// reset contract. Cold entries are NEVER cached (their warmup must continue).
+#[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+#[derive(Clone, Copy)]
+pub(super) struct HotXipDispatch {
+    pub id: usize,
+    pub block: crate::Block,
+    pub plain: Option<Prefix>,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+const HOT_XIP_SIZE: usize = 1024;
+
+#[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+#[inline(always)]
+fn hot_xip_slot(pc: u32) -> usize {
+    // All aliases in the authoritative bmap MUST have this same index.
+    // Hash only its halfword-index bits, not the higher XIP address bits.
+    let slot = crate::icache_slot(pc);
+    (slot ^ (slot >> 10)) & (HOT_XIP_SIZE - 1)
+}
+
 // SAFETY: the code cache and the compiled entries are owned by one Cpu and only used by the
 // thread that runs it; moving the Cpu (with them) to another thread is fine.
 unsafe impl Send for Jit {}
@@ -345,7 +370,39 @@ impl Jit {
         // (the mapping first: a host that refuses it gets None before anything else is made)
         let cache = CodeCache::new(64 << 20)?;
         let itab = (0..1 << ITAB_BITS).map(itab_empty).collect();
-        Some(Jit { cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
+        Some(Jit {
+            #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+            hot_xip: Vec::new(),
+            cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false
+        })
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+    #[inline]
+    pub(super) fn xip_dispatch(&self, pc: u32) -> Option<HotXipDispatch> {
+        if !(0x0200_0000..0x0400_0000).contains(&pc) { return None; }
+        self.hot_xip.get(hot_xip_slot(pc)).copied().flatten().filter(|e| e.block.pc == pc)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+    #[inline]
+    pub(super) fn remember_xip_dispatch(&mut self, id: usize, block: crate::Block) {
+        debug_assert!((0x0200_0000..0x0400_0000).contains(&block.pc));
+        // None means still cold; Some(None) means permanently no prefix.
+        // Never skip the existing warmup/compilation for a cold block.
+        let Some(plain) = self.cached_entry(id, false) else { return };
+        if self.hot_xip.is_empty() {
+            self.hot_xip.resize(HOT_XIP_SIZE, None);
+        }
+        self.hot_xip[hot_xip_slot(block.pc)] = Some(HotXipDispatch { id, block, plain });
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+    #[inline]
+    pub(super) fn invalidate_xip_dispatch(&mut self, pc: u32) {
+        // Called for EVERY authoritative bmap overwrite, including a
+        // different PC sharing its slot. A conservative L1 eviction is fine.
+        if let Some(e) = self.hot_xip.get_mut(hot_xip_slot(pc)) { *e = None; }
     }
 
     /// The dispatch result for a block that no longer needs warmup or compilation.
@@ -466,6 +523,8 @@ impl Jit {
 
     /// Forget every compiled block (the block table was rebuilt).
     pub fn reset(&mut self) {
+        #[cfg(all(target_arch = "x86_64", feature = "x64-xip-dispatch-cache"))]
+        self.hot_xip.clear();
         self.state.clear();
         self.cache.used = 0;
         self.guards.clear();

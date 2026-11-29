@@ -23,3 +23,6 @@ x64-register-cache = []
 
 # Experimental direct use of cached host registers in the x64 ALU.
 x64-direct-cache-alu = ["x64-register-cache"]
+
+# Experimental stable Core1 XIP block / compiled-dispatch L1.
+x64-xip-dispatch-cache = []
