@@ -516,11 +516,38 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
 ///
 /// # Safety
 /// `code` must come from `Jit::entry` for this bus type and the memory `mem` describes.
+#[inline]
 pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool) -> (u32, *mut u64, bool) {
+    unsafe { run_inner::<B, false>(code, cpu, bus, mem, extra, cap, inside, 0) }
+}
+
+/// R6E: the ordinary Rust entry of an x64 prefix begins with DONE=0.
+/// Its stop checks do not apply yet; the first real check is whether
+/// insns(ops)+then.len() fits LIMIT. Prefix::insns is that same number.
+/// If it cannot fit, returning here is exactly exit_imm(pc0, 0), before
+/// the RAM guard, helpers, guest instructions or tick accounting.
+/// Safety: as run; additionally min_insns is the exact Prefix::insns
+/// for code, and cpu.pc is that prefix's starting guest PC.
+#[cfg(all(target_arch = "x86_64", feature = "x64-jit-preflight"))]
+#[inline]
+pub(crate) unsafe fn run_prefix<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool, min_insns: u32) -> (u32, *mut u64, bool) {
+    unsafe { run_inner::<B, true>(code, cpu, bus, mem, extra, cap, inside, min_insns) }
+}
+
+#[inline]
+unsafe fn run_inner<B: Bus, const PREFLIGHT: bool>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool, min_insns: u32) -> (u32, *mut u64, bool) {
     #[cfg(feature = "detail-profile")]
     let _span = crate::detail_profile::span(cpu.core_id, crate::detail_profile::Region::JitRun, cpu.pc);
     // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
     let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
+    if PREFLIGHT && cpu.core_id == 1 && limit < min_insns {
+        // Same result as the x64 entry's initial fit rejection. run_fast
+        // has already synced cpu.pc/count and reset stop_rest if open.
+        // No guest or bus mutation, no new tick query, no Ctx or ABI entry.
+        #[cfg(feature = "detail-profile")]
+        crate::detail_profile::record_jit_return(cpu.core_id, 0);
+        return (0, std::ptr::null_mut(), false);
+    }
     let mut ctx = Ctx {
         cpu: cpu as *mut Cpu,
         bus: bus as *mut B as *mut (),
@@ -2247,7 +2274,7 @@ mod tests {
     /// (`quiet`: writes don't count as code writes, which would end a block after each)
     /// (`window`: the bytes of it compiled code is shown as RAM, `xip`: all of it shown as an XIP
     /// window as well, at 0 too: `Paths`)
-    struct Memory { data: Vec<u8>, flags: Vec<u8>, version: u64, mmio: u32, due_on_mmio: bool, due: bool, irq: bool, quiet: bool, window: u32, xip: bool }
+    struct Memory { data: Vec<u8>, flags: Vec<u8>, version: u64, mmio: u32, due_on_mmio: bool, due: bool, irq: bool, quiet: bool, window: u32, xip: bool, room: u64, ticks: u64 }
     const MMIO: u32 = 0x1000;
     /// How a lockstep test's loads and stores reach `Memory`, which the interpreter always reads
     /// and writes through the bus: all in line, as RAM (no word flagged); every word flagged as
@@ -2257,7 +2284,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Paths { Inline, Flagged, Xip, Bus }
     impl Memory {
-        fn new() -> Self { Self { data: vec![0; 256], flags: vec![1; 65], version: 0, mmio: 0, due_on_mmio: false, due: false, irq: false, quiet: false, window: 256, xip: false } }
+        fn new() -> Self { Self { data: vec![0; 256], flags: vec![1; 65], version: 0, mmio: 0, due_on_mmio: false, due: false, irq: false, quiet: false, window: 256, xip: false, room: 1000, ticks: 0 } }
         /// (the tests' blocks lie in bytes 0..32, their data from 32 up)
         fn paths(&mut self, paths: Paths) {
             self.flags.iter_mut().for_each(|f| *f = matches!(paths, Paths::Flagged) as u8);
@@ -2286,10 +2313,10 @@ mod tests {
         }
         fn write16(&mut self, a: u32, v: u16) { self.data[a as usize..a as usize+2].copy_from_slice(&v.to_le_bytes()); self.wrote(); }
         fn write32(&mut self, a: u32, v: u32) { self.data[a as usize..a as usize+4].copy_from_slice(&v.to_le_bytes()); self.wrote(); }
-        fn tick_room(&self) -> u64 { 1000 }
+        fn tick_room(&self) -> u64 { self.room }
         fn next_tick_due(&self) -> bool { self.due }
         fn irq_pending(&self) -> bool { self.irq }
-        fn add_ticks(&mut self, _: u64) {}
+        fn add_ticks(&mut self, n: u64) { self.ticks += n; }
         fn code_writes(&self) -> Option<u64> { Some(self.version) }
         fn jit_mem(&mut self) -> Option<JitMem> {
             let (xip, xip_base, xip_len) = if self.xip { (self.data.as_ptr(), 0, 256) } else { (std::ptr::null(), 0x02000000, 0) };
@@ -3059,6 +3086,72 @@ mod tests {
                                "{f:?} pattern={pattern} seed={seed:08x}");
                     assert_eq!(actual.regs,expected.regs,
                                "{f:?} pattern={pattern} seed={seed:08x}");
+                }
+            }
+        }
+    }
+
+    // R6E: compare preflight with the actual old generated entry, not an
+    // emulated comparison of the limit formula. Both XIP and RAM entry,
+    // with stop checks and varying bus room, caller cap and extra tick.
+    #[cfg(all(target_arch = "x86_64", feature = "x64-jit-preflight"))]
+    #[test]
+    fn preflight_matches_real_x64_entry_fit_rejection() {
+        let ops = [
+            op(Fast::MovI { d: 0, v: 0x8765_4321 }),
+            op(Fast::StW { s: 0, b: 8, off: 0 }),
+            op(Fast::LdW { d: 1, b: 8, off: 0 }),
+            op(Fast::Alu2I { d: 1, op: crate::Op::Add, v: 7 }),
+        ];
+        for pc in [0u32, 0x0200_0000] {
+            for stops in [false, true] {
+                let mut compile_bus = Memory::new();
+                let mem = compile_bus.jit_mem().unwrap();
+                let mut j = Jit::new(false).unwrap();
+                j.stops = stops;
+                let code = hot(&mut j, 0, pc, &ops, &mem);
+                let prefix = j.cached_entry(0, false).unwrap().unwrap();
+                assert_eq!(prefix.code, code);
+                assert_eq!(prefix.insns, 4);
+                for room in 0..=6u64 {
+                    for cap in 0..=6u32 {
+                        for extra in [0, 1] {
+                            for core in [0, 1] {
+                                for inside in [false, true] {
+                                    let go = |preflight: bool| {
+                                        let mut bus = Memory::new();
+                                        bus.room = room;
+                                        bus.quiet = true;
+                                        bus.flags.fill(0);
+                                        let m = bus.jit_mem().unwrap();
+                                        let mut cpu = Cpu::new(pc);
+                                        cpu.core_id = core;
+                                        cpu.regs[8] = 64;
+                                        cpu.regs[1] = 42;
+                                        cpu.stop_pc = if stops { pc + 2 } else { 0 };
+                                        cpu.stop_rest = 0;
+                                        cpu.flags = 0x8000_000f;
+                                        let r = if preflight {
+                                            unsafe { run_prefix(code, &mut cpu, &mut bus, &m, extra, cap, inside, prefix.insns) }
+                                        } else {
+                                            unsafe { run(code, &mut cpu, &mut bus, &m, extra, cap, inside) }
+                                        };
+                                        let fits = (room + 1).saturating_sub(extra as u64).min(cap as u64) >= prefix.insns as u64;
+                                        if !fits {
+                                            assert_eq!(r, (0, std::ptr::null_mut(), false));
+                                            assert_eq!((cpu.pc, cpu.regs[1], bus.ticks), (pc, 42, 0));
+                                            assert!(bus.data.iter().all(|&x| x == 0));
+                                        } else {
+                                            assert!(r.0 > 0);
+                                        }
+                                        (r, (cpu.pc, cpu.regs, cpu.flags, cpu.sp, cpu.stop_io, cpu.stop_rest),
+                                         (bus.ticks, bus.data, bus.version, bus.due, bus.irq))
+                                    };
+                                    assert_eq!(go(true), go(false), "pc={pc:x} room={room} cap={cap} extra={extra} core={core} stops={stops} inside={inside}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

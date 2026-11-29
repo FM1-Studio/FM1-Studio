@@ -824,6 +824,9 @@ impl Cpu {
                         let cap = if inside { (limit - n).min(insns) } else if open { budget - n } else { limit - n };
                         let entry = pc;
                         // SAFETY: code was compiled for this bus type and memory map
+                        #[cfg(all(target_arch = "x86_64", feature = "x64-jit-preflight"))]
+                        let (k, slot, stop) = unsafe { jit::run_prefix(code, self, bus, &mem, extra, cap, inside, insns) };
+                        #[cfg(not(all(target_arch = "x86_64", feature = "x64-jit-preflight")))]
                         let (k, slot, stop) = unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if k > 0 {

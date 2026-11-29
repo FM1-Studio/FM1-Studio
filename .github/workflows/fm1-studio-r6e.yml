@@ -1,0 +1,70 @@
+name: FM1 Studio R6E JIT Preflight PGO A-B
+on:
+  push:
+    branches: ['research/performance-r6e-jit-preflight']
+    paths:
+      - '.github/workflows/fm1-studio-r6e.yml'
+      - 'crates/fm1-live/**'
+      - 'crates/fm1-core/**'
+      - 'crates/fm1-soc/**'
+      - 'tools/Run-FM1-R6E-*'
+      - 'tools/Build-FM1-R6E-PGO.ps1'
+      - 'docs/fm1-studio-r6e.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # pinned fm1-sid firmware fixture, required by SoC tests
+      - name: Verify pinned SID test fixture
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'fm1-sid/web/sidplayer.fwsc' -PathType Leaf)) { throw 'Required SID firmware fixture is missing' }
+      - name: Test R6B control and R6E JIT preflight
+        shell: pwsh
+        run: |
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc -p fm1-live --features fm1-live/native-pair-shifts,fm1-live/x64-register-cache,fm1-live/x64-direct-cache-alu,fm1-live/detail-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc -p fm1-live --features fm1-live/native-pair-shifts,fm1-live/x64-register-cache,fm1-live/x64-direct-cache-alu,fm1-live/x64-jit-preflight,fm1-live/detail-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build matched generic PGO A-B releases
+        shell: pwsh
+        run: |
+          & ./tools/Build-FM1-R6E-PGO.ps1 -Work "$env:RUNNER_TEMP\fm1-r6e"
+      - name: Stage portable tools
+        shell: pwsh
+        run: |
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-R5A-Headless.ps1, tools/Run-FM1-R6E-Burst.ps1, tools/Run-FM1-R6E-Burst.bat, docs/fm1-studio-r6e.md, LICENSE stage/
+      - name: Windows PowerShell 5.1 exact PCM gate
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-R5A-Headless.ps1 -Output "$env:RUNNER_TEMP\fm1-r6e-gate" -FirmwareDir "$env:RUNNER_TEMP\fm1-r6e\firmware" -Rounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fixed 20k burst smoke and exact guest checkpoints
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-R6E-Burst.ps1 -Output "$env:RUNNER_TEMP\fm1-r6e-burst" -FirmwareDir "$env:RUNNER_TEMP\fm1-r6e\firmware" -GuestMs 30000 -Rounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload training and correctness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-R6E-CI-Results
+          path: |
+            ${{ runner.temp }}/fm1-r6e/logs/
+            ${{ runner.temp }}/fm1-r6e-gate/
+            ${{ runner.temp }}/fm1-r6e-burst/
+            stage/BUILD.json
+          if-no-files-found: warn
+      - name: Upload portable A-B package only after exactness gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-R6E-JITPreflight-AB-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30

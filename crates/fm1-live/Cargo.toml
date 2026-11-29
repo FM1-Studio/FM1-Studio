@@ -33,3 +33,5 @@ native-pair-shifts = ["fm1-core/native-pair-shifts"]
 x64-register-cache = ["fm1-core/x64-register-cache"]
 
 x64-direct-cache-alu = ["x64-register-cache", "fm1-core/x64-direct-cache-alu"]
+
+x64-jit-preflight = ["fm1-core/x64-jit-preflight"]
