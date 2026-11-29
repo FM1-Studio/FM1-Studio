@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true # pinned fm1-sid test fixture, required by fm1-soc tests
       - uses: actions/checkout@v4
         with:
           ref: c9265e71623d03604201ff9c26be0fb75d6aa6fc
@@ -31,6 +33,7 @@ jobs:
       - name: Test P2 candidate
         shell: pwsh
         run: |
+          if (-not (Test-Path -LiteralPath 'fm1-sid/web/sidplayer.fwsc' -PathType Leaf)) { throw 'Required pinned SID test fixture missing: check submodule checkout' }
           cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and stage P2
