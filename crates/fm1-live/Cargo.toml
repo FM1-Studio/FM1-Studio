@@ -20,3 +20,6 @@ wasapi = "0.26"
 # a file picker for the firmware (started with no arguments, F4)
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 rfd = "0.15"
+
+[features]
+host-profile = ["fm1-soc/host-profile"]

@@ -23,6 +23,9 @@ use crate::fwsc::{self, UsrLayout};
 use crate::{p33, stock_boot, stock_from_package, FlashPart, Soc, Stock, Wait, XipCache, FLASH_SIZE, RAM_BASE, VEC_BASE};
 use fm1_core::{Bus, Cpu, PlainState};
 
+#[cfg(all(feature = "host-profile", not(target_arch = "wasm32")))]
+pub mod host_profile;
+
 /// cpu0 runs in slices of this many instructions once cpu1 is running, cpu1 after each.
 pub const SLICE: u32 = 1024;
 
@@ -958,7 +961,14 @@ fn run_dual_from(
 /// cpu2_fallback), and the hardware lock it held is released (cpu0 would spin on `lockset` for
 /// ever, nothing to hand the machine to).
 fn run_cpu1_on(c1: &mut Cpu, soc: &mut Soc, cycles: u64, until: Option<Wait>) -> Result<u64, String> {
-    match run_cpu1(c1, soc, cycles, until) {
+    #[cfg(all(feature = "host-profile", not(target_arch = "wasm32")))]
+    let result = host_profile::measure(
+        if until.is_some() { host_profile::Region::Cpu1Wait } else { host_profile::Region::Cpu1 },
+        || run_cpu1(c1, soc, cycles, until),
+    );
+    #[cfg(not(all(feature = "host-profile", not(target_arch = "wasm32"))))]
+    let result = run_cpu1(c1, soc, cycles, until);
+    match result {
         Ok(k) => Ok(k),
         Err(e) if soc.cpu1_survives => {
             eprintln!("cpu1 stopped at {} ms: {e} (the chip's core would fault; cpu0 goes on alone)", soc.periph.ms());
@@ -1130,6 +1140,13 @@ impl Machine {
         }
         let Machine { cpu, cpu1, soc, pending_tick, .. } = self;
         let ram_size = soc.ram.len();
+        #[cfg(all(feature = "host-profile", not(target_arch = "wasm32")))]
+        let ran = host_profile::measure(host_profile::Region::Machine, || {
+            run_dual(cpu1, soc, n, ram_size, jit, |soc, k| {
+                host_profile::measure(host_profile::Region::Cpu0, || run_blocks(cpu, soc, k, pending_tick))
+            })
+        });
+        #[cfg(not(all(feature = "host-profile", not(target_arch = "wasm32"))))]
         let ran = run_dual(cpu1, soc, n, ram_size, jit, |soc, k| run_blocks(cpu, soc, k, pending_tick));
         if let Err(why) = &ran {
             self.halt = Some(why.clone());

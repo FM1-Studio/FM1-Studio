@@ -633,6 +633,18 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
         let (dir, step) = v.split_once(',').unwrap_or((&v, "40"));
         (dir.to_string(), step.parse().ok().filter(|&s| s > 0).unwrap_or(40))
     });
+    let host_profile_path = std::env::var_os("FM1_HOST_PROFILE_JSON");
+    #[cfg(not(feature = "host-profile"))]
+    if host_profile_path.is_some() {
+        eprintln!("FM1_HOST_PROFILE_JSON requires the separate host-profile build");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "host-profile")]
+    if host_profile_path.is_some() && (m.cpu.profile || sample || panel || film.is_some()
+        || std::env::var_os("FM1_BENCH_TRACE").is_some()) {
+        eprintln!("host profiling must run separately from other profiling");
+        std::process::exit(2);
+    }
     let (mut next_frame, mut nframes) = (0u64, 0u32);
     if let Some((dir, _)) = &film {
         if let Err(e) = std::fs::create_dir_all(dir) {
@@ -662,6 +674,10 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
         }
         if steady.is_none() && m.soc.periph.ms() >= warmup {
             steady = Some((Instant::now(), m.soc.periph.ms()));
+            #[cfg(feature = "host-profile")]
+            if host_profile_path.is_some() {
+                fm1_soc::machine::host_profile::start();
+            }
         }
         if sample && m.soc.periph.ms() > ms / 2 {
             for _ in 0..1000 {
@@ -696,6 +712,12 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
     }
     let wall = t.elapsed().as_secs_f64();
     let steady_rt = steady.map(|(t, start)| (m.soc.periph.ms() - start) as f64 / 1000.0 / t.elapsed().as_secs_f64());
+    #[cfg(feature = "host-profile")]
+    if let Some(path) = host_profile_path {
+        let (_, start_ms) = steady.expect("host profile requires a nonempty steady interval");
+        let p = fm1_soc::machine::host_profile::finish().expect("host profile started");
+        std::fs::write(path, p.json(start_ms, m.soc.periph.ms())).expect("write host profile JSON");
+    }
     let frames = m.soc.periph.audio.len() / 2;
     println!("steady: {:?}x real time; {frames} real audio frames", steady_rt);
     let starved = m.soc.refill.starved;

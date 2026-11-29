@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 fm1-core = { path = "../fm1-core" }
+
+[features]
+# Optional native wall-time measurement; disabled in normal builds.
+host-profile = []

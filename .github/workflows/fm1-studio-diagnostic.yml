@@ -5,7 +5,11 @@ on:
     paths:
       - '.github/workflows/fm1-studio-diagnostic.yml'
       - 'tools/fm1-studio-diagnostic.ps1'
-      - 'tools/Run-FM1-Diagnostic.bat'
+      - 'tools/Run-FM1-*.bat'
+      - 'tools/Run-FM1-Performance.ps1'
+      - 'crates/fm1-core/**'
+      - 'crates/fm1-soc/**'
+      - 'crates/fm1-live/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,52 +19,46 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Build native emulator (release, x64)
+      - name: Build uninstrumented emulator (release, x64)
         shell: pwsh
         run: |
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live -p fm1-emu
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Stage portable package
-        shell: pwsh
-        run: |
           New-Item -ItemType Directory -Force stage | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe, target/x86_64-pc-windows-msvc/release/fm1-emu.exe stage/
-          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-Diagnostic.bat, docs/fm1-studio-diagnostics.md, LICENSE stage/
-          & ./stage/fm1-live.exe --version | Set-Content stage/BUILD.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content stage/BUILD.txt "FM1 Studio diagnostic 0.1.0; source commit $env:GITHUB_SHA"
-      - name: Validate diagnostic harness on Windows PowerShell 5.1
-        shell: powershell
-        run: |
-          & ./stage/fm1-studio-diagnostic.ps1 -Output "$env:RUNNER_TEMP\fm1-diagnostic-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify workload completion and generated PCM
+      - name: Test optional host instrumentation
         shell: pwsh
         run: |
-          $rows = @(Import-Csv "$env:RUNNER_TEMP/fm1-diagnostic-smoke/summary.csv")
-          if ($rows.Count -ne 6) { throw 'Expected six benchmark results' }
-          foreach ($r in $rows) {
-            if ($r.status -ne 'ok' -or [int]$r.emulatedMs -lt 12000 -or [int]$r.pcmSamples -le 0) {
-              throw "Incomplete benchmark: $($r.name)"
-            }
-            if ($r.name -match 'play|note' -and [int]$r.nonzeroSamples -le 0) {
-              throw "No nonzero PCM: $($r.name)"
-            }
-          }
-          $rows | Format-Table name,status,steadyRealtime,peakPCM16,starvedHalves
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-soc --features host-profile host_profile_counts_nested_regions_and_resets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build separate instrumented emulator
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live --features host-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/fm1-live-profile.exe
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-Diagnostic.bat, tools/Run-FM1-Performance.ps1, tools/Run-FM1-Performance.bat, docs/fm1-studio-diagnostics.md, docs/fm1-studio-host-profile.md, LICENSE stage/
+          & ./stage/fm1-live.exe --version | Set-Content stage/BUILD.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content stage/BUILD.txt "FM1 Studio 0.2.0 P1 host profiling; source commit $env:GITHUB_SHA"
+      - name: Validate on Windows PowerShell 5.1 and compare PCM
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-Performance.ps1 -Output "$env:RUNNER_TEMP\fm1-performance-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware" -Rounds 1 -ProfileRounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: FM1-Studio-CI-Diagnostics
-          path: ${{ runner.temp }}/fm1-diagnostic-smoke/
+          name: FM1-Studio-CI-HostProfile
+          path: ${{ runner.temp }}/fm1-performance-smoke/
           if-no-files-found: warn
       - name: Upload portable Windows build
         uses: actions/upload-artifact@v4
         with:
-          name: FM1-Studio-0.1.0-Diagnostic-Windows-x64
+          name: FM1-Studio-0.2.0-P1-HostProfile-Windows-x64
           path: stage/
           if-no-files-found: error
           retention-days: 30
