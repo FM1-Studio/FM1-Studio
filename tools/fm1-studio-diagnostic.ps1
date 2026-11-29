@@ -92,7 +92,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Unable to query emulator version.' }
 $cpu = $null
 try { $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name) } catch {}
 $meta = [ordered]@{
-    schema=1; created=(Get-Date).ToUniversalTime().ToString('o')
+    schema=2; created=(Get-Date).ToUniversalTime().ToString('o')
     emulatorVersion=$version
     emulatorSHA256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     cpu=$cpu; logicalProcessors=[Environment]::ProcessorCount
@@ -132,12 +132,28 @@ try {
             $env:FM1_BENCH_JSON=$json
             $env:FM1_BENCH_WAV=$pcm
             $argsLine = '--fwsc "' + $fw[$c.Id].Path + '" --mhz ' + $c.MHz + ' --bench 12000'
-            $proc = Start-Process -FilePath $exe -ArgumentList $argsLine -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+            # Keep our own process handle: Start-Process -PassThru can return a null
+            # ExitCode on Windows PowerShell 5.1 even after WaitForExit.
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo.FileName = $exe
+            $proc.StartInfo.Arguments = $argsLine
+            $proc.StartInfo.UseShellExecute = $false
+            $proc.StartInfo.CreateNoWindow = $true
+            $proc.StartInfo.RedirectStandardOutput = $true
+            $proc.StartInfo.RedirectStandardError = $true
             $status='ok'
+            $exitCode=$null
             try {
+                if (-not $proc.Start()) { throw "Unable to start $exe" }
+                $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+                $stderrTask = $proc.StandardError.ReadToEndAsync()
                 if (-not $proc.WaitForExit(240000)) {
                     $status='timeout'; $proc.Kill(); $proc.WaitForExit()
-                } elseif ($proc.ExitCode -ne 0) { $status="exit-$($proc.ExitCode)" }
+                }
+                $exitCode = $proc.ExitCode
+                if ($status -eq 'ok' -and $exitCode -ne 0) { $status="exit-$exitCode" }
+                [IO.File]::WriteAllText($stdout, $stdoutTask.GetAwaiter().GetResult())
+                [IO.File]::WriteAllText($stderr, $stderrTask.GetAwaiter().GetResult())
             } finally { $proc.Dispose() }
             $m=$null
             if (Test-Path -LiteralPath $json) {
@@ -158,7 +174,7 @@ try {
             } elseif ($status -eq 'ok') { $status='missing-pcm' }
             if ($status -eq 'ok' -and ($null -eq $m -or $m.emulatedMs -lt 12000)) { $status='incomplete' }
             $row=[pscustomobject][ordered]@{
-                name=$name; firmware=$c.Id; mhz=$c.MHz; profile=$c.Profile; status=$status
+                name=$name; firmware=$c.Id; mhz=$c.MHz; profile=$c.Profile; status=$status; exitCode=$exitCode
                 emulatedMs=$m.emulatedMs; realtime=$m.realtime; steadyRealtime=$m.steadyRealtime
                 wallSeconds=$m.wallSeconds; audioFrames=$m.audioFrames; starvedHalves=$m.starvedHalves
                 pcmSamples=$samples; nonzeroSamples=$nonzero; peakPCM16=$peak; audioSHA256=$audioHash
@@ -176,3 +192,4 @@ try {
 }
 Write-Host "Reports: $out"
 if (@($rows | Where-Object status -ne 'ok').Count -gt 0) { exit 1 }
+exit 0
