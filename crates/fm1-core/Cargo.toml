@@ -20,3 +20,6 @@ native-pair-shifts = []
 
 # Experimental local x64 guest-register writeback cache.
 x64-register-cache = []
+
+# Experimental direct use of cached host registers in the x64 ALU.
+x64-direct-cache-alu = ["x64-register-cache"]

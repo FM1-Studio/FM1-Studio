@@ -251,6 +251,164 @@ impl Gen<'_> {
         self.cache_writeback();
         self.cache = [None; 4];
     }
+    // R6B: use a cached guest operand in its assigned host register
+    // instead of round-tripping it through the traditional scratch pair.
+    // These routines are called only from allowlisted straight-line
+    // emission. They do not change the R6A span or writeback contract.
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_read(&mut self, r: u8, scratch: Reg) -> Reg {
+        if let Some(i) = self.cache_index(r) {
+            let host = CACHE_HOSTS[i];
+            let slot = self.cache[i].as_mut().unwrap();
+            if !slot.valid {
+                self.a.ld(host, m(CPU, off_reg(r) as i32));
+                slot.valid = true;
+                #[cfg(feature = "detail-profile")]
+                { self.traffic.loads[(r & 15) as usize] += 1; }
+            }
+            host
+        } else {
+            self.ld_reg(scratch, r);
+            scratch
+        }
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_target(&self, d: u8) -> Reg {
+        self.cache_index(d).map_or(RDX, |i| CACHE_HOSTS[i])
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_write(&mut self, d: u8, src: Reg) {
+        if let Some(i) = self.cache_index(d) {
+            let host = CACHE_HOSTS[i];
+            if host != src { self.a.mov_rr(host, src); }
+            let slot = self.cache[i].as_mut().unwrap();
+            slot.valid = true;
+            slot.dirty = true;
+        } else {
+            self.a.st(m(CPU, off_reg(d) as i32), src);
+            #[cfg(feature = "detail-profile")]
+            { self.traffic.stores[(d & 15) as usize] += 1; }
+        }
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_mov(&mut self, d: u8, s: u8) -> bool {
+        if self.cache_index(d).is_none() && self.cache_index(s).is_none() {
+            return false;
+        }
+        let src = self.direct_read(s, RAX);
+        self.direct_write(d, src);
+        true
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_binary(&mut self, d: u8, a: u8, b: u8, op: Op) -> bool {
+        // Leave variable shifts on the original scratch-register emitter.
+        if matches!(op, Op::Shl | Op::Shr | Op::Sar)
+            || (self.cache_index(d).is_none() && self.cache_index(a).is_none()
+                && self.cache_index(b).is_none()) {
+            return false;
+        }
+        // Read BOTH sources before modifying the destination; all register
+        // aliases, including d == b in a noncommutative op, are permitted.
+        let mut lhs = self.direct_read(a, RAX);
+        let mut rhs = self.direct_read(b, RCX);
+        let target = self.direct_target(d);
+        let op = if matches!(op, Op::RSub) {
+            std::mem::swap(&mut lhs, &mut rhs);
+            Op::Sub
+        } else { op };
+        if matches!(op, Op::AndNot) {
+            // Complement a temporary, never the cached source.
+            self.a.mov_rr(R11, rhs);
+            self.a.not(R11);
+            rhs = R11;
+        }
+        if target == rhs && target != lhs {
+            if matches!(op, Op::Add | Op::Or | Op::Xor | Op::And | Op::Mul) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            } else {
+                // target is a cache register here, not the scratch RDX.
+                debug_assert!(target != RDX);
+                self.a.mov_rr(RDX, rhs);
+                rhs = RDX;
+            }
+        }
+        if target != lhs { self.a.mov_rr(target, lhs); }
+        match op {
+            Op::Add => self.a.alu_rr(Alu::Add, target, rhs),
+            Op::Sub => self.a.alu_rr(Alu::Sub, target, rhs),
+            Op::Or => self.a.alu_rr(Alu::Or, target, rhs),
+            Op::Xor => self.a.alu_rr(Alu::Xor, target, rhs),
+            Op::And | Op::AndNot => self.a.alu_rr(Alu::And, target, rhs),
+            Op::Mul => self.a.imul(target, rhs),
+            _ => unreachable!(),
+        }
+        self.direct_write(d, target);
+        true
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_imm(&mut self, d: u8, a: u8, v: u32, op: Op) -> bool {
+        if self.cache_index(d).is_none() && self.cache_index(a).is_none() {
+            return false;
+        }
+        let lhs = self.direct_read(a, RAX);
+        let target = self.direct_target(d);
+        if target != lhs { self.a.mov_rr(target, lhs); }
+        match op {
+            Op::Add => self.add_imm(target, v),
+            Op::Sub => self.a.alu_ri(Alu::Sub, target, v),
+            Op::RSub => {
+                self.a.neg(target);
+                self.add_imm(target, v);
+            }
+            Op::Or => self.a.alu_ri(Alu::Or, target, v),
+            Op::Xor => self.a.alu_ri(Alu::Xor, target, v),
+            Op::And => self.a.alu_ri(Alu::And, target, v),
+            Op::AndNot => self.a.alu_ri(Alu::And, target, !v),
+            Op::Mul => {
+                self.a.mov_ri(RCX, v);
+                self.a.imul(target, RCX);
+            }
+            Op::Shl | Op::Shr | Op::Sar => {
+                // The general guest ALU uses the low eight count bits,
+                // unlike the specialized ShlI/SarI forms (masked to 31).
+                let n = v & 0xff;
+                if n >= 32 && !matches!(op, Op::Sar) {
+                    self.a.mov_ri(target, 0);
+                } else if n != 0 {
+                    self.a.sh_i(match op {
+                        Op::Shl => Sh::Shl, Op::Shr => Sh::Shr, _ => Sh::Sar,
+                    }, target, n.min(31) as u8);
+                }
+            }
+        }
+        self.direct_write(d, target);
+        true
+    }
+
+    #[cfg(feature = "x64-direct-cache-alu")]
+    fn direct_emit(&mut self, fast: Fast) -> bool {
+        // Empty mapping at every helper, branch, probe and pair barrier.
+        // Do not change any uncached emitter or guest-flag semantics.
+        match fast {
+            Fast::Mov { d, s } => self.direct_mov(d, s),
+            Fast::AddRI { d, s, v } => self.direct_imm(d, s, v, Op::Add),
+            Fast::ShlI { d, s, n } => self.direct_imm(d, s, (n & 31) as u32, Op::Shl),
+            Fast::SarI { d, s, n } => self.direct_imm(d, s, (n & 31) as u32, Op::Sar),
+            Fast::Alu3 { d, a, b, op } => self.direct_binary(d, a, b, op),
+            Fast::Alu2 { d, b, op } => self.direct_binary(d, d, b, op),
+            Fast::Alu3I { d, a, v, op } => self.direct_imm(d, a, v, op),
+            Fast::Alu2I { d, v, op } => self.direct_imm(d, d, v, op),
+            Fast::A4 { d, s, op, rk: 0, rv } => self.direct_binary(d, s, rv as u8, op),
+            Fast::A4 { d, s, op, rk: 1, rv } => self.direct_imm(d, s, rv, op),
+            _ => false,
+        }
+    }
+
     fn ld_reg(&mut self, d: Reg, r: u8) {
         #[cfg(feature = "x64-register-cache")]
         if let Some(i) = self.cache_index(r) {
@@ -696,6 +854,8 @@ impl Gen<'_> {
 /// Native code for one plain micro-op, instruction `idx` of its block (the helpers' tick index),
 /// `next_pc` after it; true: it may have used the bus.
 fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: bool) -> bool {
+    #[cfg(feature = "x64-direct-cache-alu")]
+    if g.direct_emit(fast) { return false; }
     let count = idx + 1;
     let mut bus_used = false;
     match fast {

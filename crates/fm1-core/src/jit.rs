@@ -2971,6 +2971,95 @@ mod tests {
         }
     }
 
+    // R6B: force reusable registers into the cache and execute real x64
+    // code for all destination/source aliases, cached/uncached destinations,
+    // every ALU kind, and count/overflow edges. Compare with the uncached
+    // JIT (which has the same dead-flag contract) and interpreter registers.
+    #[cfg(all(target_arch = "x86_64", feature = "x64-direct-cache-alu"))]
+    #[test]
+    fn direct_cache_alu_matches_uncached_and_interpreter() {
+        use crate::Op;
+        let mut cases = Vec::new();
+        let ops = [Op::Add, Op::Sub, Op::RSub, Op::And, Op::AndNot,
+                   Op::Or, Op::Xor, Op::Mul, Op::Shl, Op::Shr, Op::Sar];
+        for d in [0u8, 1, 2, 15] {
+            for a in [0u8, 1, 2, 15] {
+                for b in [0u8, 1, 2, 15] {
+                    for op in ops {
+                        cases.push((Fast::Alu3 { d,a,b,op }, d,a,b));
+                        cases.push((Fast::A4 { d,s:a,op,rk:0,rv:b as u32 }, d,a,b));
+                        if d == a {
+                            cases.push((Fast::Alu2 { d,b,op }, d,a,b));
+                        }
+                    }
+                }
+                for v in [0u32,1,7,31,32,63,255,256,257,0x8000_0000,u32::MAX] {
+                    for op in ops {
+                        cases.push((Fast::Alu3I { d,a,v,op },d,a,a));
+                        cases.push((Fast::A4 { d,s:a,op,rk:1,rv:v },d,a,a));
+                        if d == a { cases.push((Fast::Alu2I { d,v,op },d,a,a)); }
+                    }
+                    cases.push((Fast::AddRI { d,s:a,v },d,a,a));
+                    cases.push((Fast::ShlI { d,s:a,n:v as u8 },d,a,a));
+                    cases.push((Fast::SarI { d,s:a,n:v as u8 },d,a,a));
+                }
+                cases.push((Fast::Mov { d,s:a },d,a,a));
+            }
+        }
+        let pc = 0x0200_0000;
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        let mut cached = Jit::new(false).unwrap();
+        let mut uncached = Jit::new(true).unwrap();
+        let mut id = 0;
+        for (f,d,a,b) in cases {
+            for pattern in 0..3 {
+                // Pattern 0 caches all participants. Patterns 1 and 2
+                // occupy all four slots with other hot registers, then
+                // leave selected source(s) or destination uncached.
+                let mut block = Vec::new();
+                let mut reuse = |r: u8| {
+                    let count = if pattern == 0 { 2 } else { 6 };
+                    for _ in 0..count {
+                        block.push(op(Fast::Mov { d:r,s:r }));
+                    }
+                };
+                if pattern == 0 {
+                    reuse(a); reuse(b); reuse(d);
+                } else {
+                    // Reserve three slots for unrelated high-traffic regs.
+                    reuse(5); reuse(6); reuse(7);
+                    reuse(if pattern == 1 { a } else { d });
+                }
+                block.push(op(f));
+                let code = hot(&mut cached,id,pc,&block,&mem);
+                let control = hot(&mut uncached,id,pc,&block,&mem);
+                id += 1;
+                for seed in [0u32,0x8000_0000,0x9e37_79b9] {
+                    let mut actual = Cpu::new(pc);
+                    actual.regs = std::array::from_fn(|r| seed ^ (r as u32).wrapping_mul(0x1020_3041));
+                    actual.flags = 0x8000_000f;
+                    let mut reference = Cpu::new(pc);
+                    reference.regs = actual.regs;
+                    reference.flags = actual.flags;
+                    let mut expected = Cpu::new(pc);
+                    expected.regs = actual.regs;
+                    expected.flags = actual.flags;
+                    expected.exec_fast(&mut bus,f,pc+2);
+                    let k = unsafe { run(code,&mut actual,&mut bus,&mem,0,64,false) }.0;
+                    let c = unsafe { run(control,&mut reference,&mut bus,&mem,0,64,false) }.0;
+                    assert_eq!(k,block.len() as u32);
+                    assert_eq!(k,c);
+                    assert_eq!((actual.regs,actual.flags,actual.pc),
+                               (reference.regs,reference.flags,reference.pc),
+                               "{f:?} pattern={pattern} seed={seed:08x}");
+                    assert_eq!(actual.regs,expected.regs,
+                               "{f:?} pattern={pattern} seed={seed:08x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_runners_stretch_leaves_where_a_call_would_end() {
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
