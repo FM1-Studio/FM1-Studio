@@ -10,12 +10,12 @@ use std::time::Instant;
 #[repr(usize)]
 pub(crate) enum Region {
     RunFast, BlockLookup, StepOne, JitRun, JitCode,
-    ReadHelper, WriteHelper, OpHelper, QuietHelper, PairHelper, RamGuard,
+    ReadHelper, WriteHelper, OpHelper, QuietHelper, PairHelper, RamGuard, NativeShiftBoundary,
 }
-const REGIONS: usize = 11;
+const REGIONS: usize = 12;
 const NAMES: [&str; REGIONS] = [
     "runFast", "blockLookup", "stepOne", "jitRun", "jitCode",
-    "readHelper", "writeHelper", "opHelper", "quietHelper", "pairHelper", "ramGuard",
+    "readHelper", "writeHelper", "opHelper", "quietHelper", "pairHelper", "ramGuard", "nativeShiftBoundary",
 ];
 const RATE: u64 = 256;
 
@@ -66,6 +66,8 @@ struct Profile {
     helper_samples: BTreeMap<(u32, String, u32), Bucket>,
     buckets: [[Bucket; REGIONS]; 2],
     entry_pcs: BTreeMap<(u32, u32), Bucket>,
+    jit_retired: [u64; 2],
+    jit_zero_returns: [u64; 2],
     emitted: Vec<Emission>,
     clock_median_ns: u64,
 }
@@ -95,12 +97,28 @@ pub fn start() {
             p.buckets = [[Bucket::default(); REGIONS]; 2];
             p.entry_pcs.clear();
             p.helper_samples.clear();
+            p.jit_retired = [0; 2];
+            p.jit_zero_returns = [0; 2];
         }
     });
 }
 /// Reset timing and counters for one guest window without retaining static emission metadata.
 pub fn start_window() {
     PROFILE.with(|p| *p.borrow_mut() = Some(Profile { active: true, ..Profile::default() }));
+}
+/// Exact generated-code return counts, including chained blocks. These
+/// count guest instructions, not host instructions or exclusive time.
+/// Do not enable Cpu::profile: that would select different JIT emission.
+#[inline]
+pub(crate) fn record_jit_return(core: u32, retired: u32) {
+    PROFILE.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(p) = p.as_mut().filter(|p| p.active) {
+            let i = (core as usize).min(1);
+            p.jit_retired[i] = p.jit_retired[i].saturating_add(retired as u64);
+            p.jit_zero_returns[i] += u64::from(retired == 0);
+        }
+    });
 }
 pub(crate) struct Span {
     start: Instant,
@@ -168,8 +186,8 @@ pub fn finish_json(start_ms: u64, end_ms: u64) -> Option<String> {
     let p = PROFILE.with(|p| p.borrow_mut().take())?;
     if !p.active { return None; }
     let mut s = format!(
-        "{{\"schema\":1,\"sampleRate\":{},\"startMs\":{},\"endMs\":{},\"clockMedianNs\":{},\"regions\":[",
-        RATE, start_ms, end_ms, p.clock_median_ns
+        "{{\"schema\":2,\"sampleRate\":{},\"startMs\":{},\"endMs\":{},\"clockMedianNs\":{},\"jitRetired\":{:?},\"jitZeroReturns\":{:?},\"regions\":[",
+        RATE, start_ms, end_ms, p.clock_median_ns, p.jit_retired, p.jit_zero_returns
     );
     let mut comma = "";
     for (core, bs) in p.buckets.iter().enumerate() {
@@ -211,6 +229,21 @@ pub fn finish_json(start_ms: u64, end_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_retired_counts_are_window_local() {
+        record_jit_return(1, 100);
+        start_window();
+        record_jit_return(0, 7);
+        record_jit_return(1, 13);
+        record_jit_return(1, 0);
+        record_jit_return(1, 17);
+        let s = finish_json(0, 250).unwrap();
+        assert!(s.contains("\"jitRetired\":[7, 30]"));
+        assert!(s.contains("\"jitZeroReturns\":[0, 1]"));
+        start_window();
+        assert!(finish_json(250, 500).unwrap().contains("\"jitRetired\":[0, 0]"));
+    }
+
     #[test]
     fn burst_window_samples_helper_types_and_resets() {
         start_window();

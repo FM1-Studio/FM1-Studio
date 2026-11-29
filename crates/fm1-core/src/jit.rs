@@ -554,6 +554,8 @@ pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, me
             bus.add_ticks((need - ctx.synced) as u64);
         }
     }
+    #[cfg(feature = "detail-profile")]
+    crate::detail_profile::record_jit_return(cpu.core_id, k);
     (k, ctx.slot, ctx.stop != 0)
 }
 
@@ -691,6 +693,8 @@ code_abi! {
 fn h_native_pair_shift_boundary<B: Bus>(ctx: *mut Ctx, idx: u32) {
     // SAFETY: the live context and bus pointer, as in h_op.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::NativeShiftBoundary, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);

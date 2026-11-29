@@ -777,6 +777,16 @@ fn run_cpu1_in(c1: &mut Cpu, soc: &mut Soc, cycles: u64, probe: (u32, [u32; 16],
             c1.stop_pc = probe.0;
             c1.stop_io = 0;
         }
+        #[cfg(all(feature = "host-profile", not(target_arch = "wasm32")))]
+        let k = {
+            use host_profile::Cpu1Phase;
+            let phase = if until.is_some() { Cpu1Phase::LockWait }
+                else if stretch { Cpu1Phase::ProbeStretch }
+                else if probing > 0 { Cpu1Phase::ProbeBlock }
+                else { Cpu1Phase::Busy };
+            host_profile::measure_cpu1_run(phase, || c1.run_fast(&mut bus, chunk as u32))
+        };
+        #[cfg(not(all(feature = "host-profile", not(target_arch = "wasm32"))))]
         let k = c1.run_fast(&mut bus, chunk as u32);
         c1.stop_pc = 0;
         let k = match k {
