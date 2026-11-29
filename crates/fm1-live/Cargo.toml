@@ -27,3 +27,5 @@ host-profile = ["fm1-soc/host-profile"]
 detail-profile = ["fm1-core/detail-profile", "host-profile"]
 
 special-pair-helpers = ["fm1-core/special-pair-helpers"]
+
+native-pair-shifts = ["fm1-core/native-pair-shifts"]

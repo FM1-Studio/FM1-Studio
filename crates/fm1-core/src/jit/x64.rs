@@ -1033,6 +1033,78 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.st_sp(RDX);
             g.ind_brk(count, true);
         }
+        // R5E: native immediate 64-bit shifts, including signed saturation
+        // and the original carry bit. Keep the sync/stop/IRQ boundary; the
+        // general executor is no longer called on this path. Explicit helper
+        // profiling continues through h_op so its counters stay meaningful.
+        #[cfg(feature = "native-pair-shifts")]
+        Fast::Raw { route: 21, raw } if raw & 0xff == 0xd0 && !profile => {
+            let lo = (2 * ((raw >> 29) & 7)) as u8;
+            let encoded_n = ((raw >> 16) & 15) | (((raw >> 24) & 3) << 4);
+            let n = if encoded_n == 0 { 64 } else { encoded_n as u8 };
+            let kind = (raw >> 26) & 3;
+            let pair = m(CPU, off_reg(lo) as i32);
+            let flags = m(CPU, std::mem::offset_of!(crate::Cpu, flags) as i32);
+            g.a.mov_rr64(RDI, CTX);
+            g.idx(RSI, idx);
+            g.call(super::h_native_pair_shift_boundary::<B> as *const () as u64);
+            // The register array is contiguous, little endian, and x64 permits
+            // an unaligned 64-bit access to the two u32 elements.
+            #[cfg(feature = "detail-profile")]
+            {
+                for r in [lo, lo + 1] {
+                    g.traffic.loads[r as usize] += 1;
+                    g.traffic.stores[r as usize] += 1;
+                }
+            }
+            g.a.ld64(RAX, pair);
+            // Preserve all flags except guest C. Use the original unshifted
+            // value, including immediate encoding 0 = 64 (not x86 count 0).
+            g.a.ld(RCX, flags);
+            g.a.alu_ri(Alu::And, RCX, !crate::F_C);
+            g.a.mov_rr(RDX, RCX);
+            g.a.alu_ri(Alu::Or, RDX, crate::F_C);
+            g.a.bt64(RAX, if kind < 2 { 64 - n } else { n - 1 });
+            g.a.cmov(Cc::B, RCX, RDX);
+            g.a.st(flags, RCX);
+            match kind {
+                0 | 2 => {
+                    if n == 64 {
+                        g.a.mov_ri(RAX, 0);
+                    } else {
+                        g.a.sh_i64(if kind == 0 { Sh::Shl } else { Sh::Shr }, RAX, n);
+                    }
+                }
+                1 => {
+                    let negative = g.a.label();
+                    let done = g.a.label();
+                    if n == 64 {
+                        // Only zero can be shifted left by 64 without saturation.
+                        g.a.test_rr64(RAX, RAX);
+                        g.a.jcc(Cc::E, done);
+                    } else {
+                        g.a.mov_rr64(RDX, RAX);
+                        g.a.sh_i64(Sh::Shl, RAX, n);
+                        g.a.mov_rr64(R10, RAX);
+                        g.a.sh_i64(Sh::Sar, R10, n);
+                        g.a.cmp_rm64(R10, pair);
+                        g.a.jcc(Cc::E, done);
+                        // Overflow: the original sign selects the saturation limit.
+                        g.a.test_rr64(RDX, RDX);
+                    }
+                    g.a.jcc(Cc::S, negative);
+                    g.a.mov_ri64(RAX, i64::MAX as u64);
+                    g.a.jmp(done);
+                    g.a.bind(negative);
+                    g.a.mov_ri64(RAX, i64::MIN as u64);
+                    g.a.bind(done);
+                }
+                _ => g.a.sh_i64(Sh::Sar, RAX, n.min(63)),
+            }
+            g.a.st64(pair, RAX);
+            // Same post-op exits as h_op (including glued/swapped pairs).
+            bus_used = true;
+        }
         // ---- everything else: the interpreter's executor for this one op
         other => {
             let p = g.kept.op(other);

@@ -681,6 +681,26 @@ fn h_op<B: Bus, const PROF: bool, const KIND: u8>(ctx: *mut Ctx, op: *const Fast
 }
 }
 
+// R5E: the immediate pair shift changes only Cpu.regs and Cpu.flags. Keep the
+// original helper's exact tick sync, idle-probe IO marker and bus/IRQ checks.
+// Bus queries cannot depend on the result of this pure CPU operation. Running
+// those checks immediately before it is equivalent; the emitted instruction
+// completes before the usual check_brk/check_pair exit. No generic executor call.
+code_abi! {
+#[cfg(all(target_arch = "x86_64", feature = "native-pair-shifts"))]
+fn h_native_pair_shift_boundary<B: Bus>(ctx: *mut Ctx, idx: u32) {
+    // SAFETY: the live context and bus pointer, as in h_op.
+    let ctx = unsafe { &mut *ctx };
+    let bus = unsafe { &mut *(ctx.bus as *mut B) };
+    unsafe { sync(ctx, bus, idx) };
+    stop_io(ctx);
+    if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
+        ctx.brk = 1;
+    }
+    ctx.irq = 2;
+}
+}
+
 code_abi! {
 /// `h_op` for a `Fast::quiet` op (`cli`, `R = icfg`): CPU state only, so as for an op compiled
 /// inline, no ticks to sync first and nothing due after (it cannot change either).
@@ -2803,6 +2823,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // The feature must generate and execute actual x64 code, not just another
+    // selected Rust executor. Kept.ops detects an accidental h_op fallback.
+    #[cfg(all(target_arch = "x86_64", feature = "native-pair-shifts"))]
+    #[test]
+    fn native_immediate_pair_shifts_match_executor() {
+        let mut seed = 0x1357_9bdf_2468_ace0u64;
+        for stops in [false, true] {
+            let mut j = Jit::new(false).unwrap();
+            j.stops = stops;
+            let mut bus = Memory::new();
+            let mem = bus.jit_mem().unwrap();
+            let mut id = 0;
+            for p in 0..8u32 {
+                for kind in 0..4u32 {
+                    for encoded_n in 0..64u32 {
+                        let raw = 0xe1d0 | (p << 29) | (kind << 26)
+                            | ((encoded_n & 15) << 16) | ((encoded_n >> 4) << 24);
+                        let f = Fast::Raw { route: 21, raw };
+                        let block = [BOp { len: 4, ..op(f) }, op(Fast::Nop)];
+                        let kept_before = j.kept.ops.len();
+                        let code = hot(&mut j, id, 0, &block, &mem);
+                        id += 1;
+                        assert_eq!(j.kept.ops.len(), kept_before, "unexpected fallback {raw:08x}");
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let n = if encoded_n == 0 { 64 } else { encoded_n };
+                        let positive_limit = (i64::MAX as u64) >> n.min(63);
+                        let negative_limit = ((i64::MIN) >> n.min(63)) as u64;
+                        for (sample, x) in [
+                            0, 1, u64::MAX, i64::MIN as u64, i64::MAX as u64,
+                            0x1234_5678_8765_4321, 0xaaaa_aaaa_5555_5555,
+                            positive_limit, positive_limit.wrapping_add(1),
+                            negative_limit, negative_limit.wrapping_sub(1), seed,
+                        ].into_iter().enumerate() {
+                            let mut cpu = Cpu::new(0);
+                            cpu.regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x1020_3041));
+                            cpu.regs[(2 * p) as usize] = x as u32;
+                            cpu.regs[(2 * p + 1) as usize] = (x >> 32) as u32;
+                            // Include unrelated high bits; only carry may change.
+                            cpu.flags = 0x8000_0000 | ((sample as u32 * 7) & 15);
+                            cpu.stop_pc = if stops { 0x0200_0000 } else { 0 };
+                            let mut expected = Cpu::new(0);
+                            expected.regs = cpu.regs;
+                            expected.flags = cpu.flags;
+                            let mut reference = Memory::new();
+                            assert_eq!(expected.exec_fast(&mut reference, f, 4), None);
+                            bus.due = sample % 2 == 0;
+                            bus.irq = sample % 3 == 0;
+                            let expected_count = if bus.due { 1 } else { 2 };
+                            let expected_pc = if bus.due { 4 } else { 6 };
+                            let (got, _, stopped) = unsafe {
+                                run(code, &mut cpu, &mut bus, &mem, 2, 8, false)
+                            };
+                            assert_eq!((cpu.regs, cpu.flags), (expected.regs, expected.flags),
+                                "{raw:08x}, x={x:016x}, stops={stops}");
+                            assert_eq!((got, cpu.pc, stopped), (expected_count, expected_pc, false));
+                            assert_eq!(cpu.stop_io != 0, stops);
+                        }
+                    }
+                }
+            }
+        }
+        // A register-count pair shift and explicit JIT helper profiling retain
+        // their original generic path.
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        for (profile, raw) in [(false, 0xe1d8), (true, 0x0001_e1d0)] {
+            let mut j = Jit::new(profile).unwrap();
+            let f = Fast::Raw { route: 21, raw };
+            let code = hot(&mut j, 0, 0, &[BOp { len: 4, ..op(f) }], &mem);
+            assert_eq!(j.kept.ops.len(), 1);
+            let mut cpu = Cpu::new(0);
+            cpu.regs[0] = 3;
+            cpu.regs[1] = 0x1234_5678;
+            let mut expected = Cpu::new(0);
+            expected.regs = cpu.regs;
+            expected.exec_fast(&mut Memory::new(), f, 4);
+            assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 8, false) }.0, 1);
+            assert_eq!((cpu.regs, cpu.flags, cpu.pc), (expected.regs, expected.flags, 4));
         }
     }
 
