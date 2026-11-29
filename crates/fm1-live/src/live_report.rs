@@ -15,6 +15,7 @@ pub(super) struct AudioCounters {
     pub missing_source_frames: AtomicU64,
     pub errors: AtomicU64,
     pub gui_frames: AtomicU64,
+    pub prefill_callbacks: AtomicU64,
 }
 impl AudioCounters {
     pub fn callback(&self, out: &[f32], channels: usize, missing: u64) {
@@ -89,12 +90,19 @@ fn thread_cpu_ns() -> Option<u64> {
 #[cfg(not(windows))]
 fn thread_cpu_ns() -> Option<u64> { None }
 
-const HEADER: &str = "phase,wallMs,emulatedMs,queueMs,targetMs,hostUnderruns,firmwareStarvedHalves,generatedFrames,nonzeroBatches,droppedSourceFrames,outputCallbacks,outputFrames,nonzeroCallbacks,missingSourceFrames,audioErrors,guiFrames,deviceRate,deviceChannels,audioStarted,deviceOpened,audioLost,clockOffsetMs,mode,paceNs,paceCalls,runNs,runCalls,sleepNs,sleepCalls,audioNs,audioCalls,panelNs,panelCalls,threadCpuNs,cpu0Instructions,cpu1Instructions";
+// Only the two diagnostic reserve sizes plus the original behavior.
+fn parse_reserve_ms(s: &str) -> Option<u32> {
+    match s { "0" => Some(0), "600" => Some(600), "1500" => Some(1500), _ => None }
+}
+
+const HEADER: &str = "phase,wallMs,emulatedMs,queueMs,targetMs,hostUnderruns,firmwareStarvedHalves,generatedFrames,nonzeroBatches,droppedSourceFrames,outputCallbacks,outputFrames,nonzeroCallbacks,missingSourceFrames,audioErrors,guiFrames,deviceRate,deviceChannels,audioStarted,deviceOpened,audioLost,clockOffsetMs,mode,paceNs,paceCalls,runNs,runCalls,sleepNs,sleepCalls,audioNs,audioCalls,panelNs,panelCalls,threadCpuNs,cpu0Instructions,cpu1Instructions,reserveMs,prefillCallbacks,prefillReadyWallMs";
 
 pub(super) struct Report {
     path: PathBuf,
     pub duration_ms: u64,
     pub mode: Mode,
+    pub reserve_ms: u32,
+    ready_wall_ms: Option<u64>,
     pub timing: Timing,
     thread_start_ns: Option<u64>,
     csv: String,
@@ -105,8 +113,8 @@ pub(super) struct Report {
 impl Report {
     pub fn from_env() -> Result<Option<Self>, String> {
         let Some(path) = std::env::var_os("FM1_LIVE_REPORT") else {
-            if std::env::var_os("FM1_LIVE_MODE").is_some() {
-                return Err("FM1_LIVE_MODE requires FM1_LIVE_REPORT".into());
+            if std::env::var_os("FM1_LIVE_MODE").is_some() || std::env::var_os("FM1_LIVE_RESERVE_MS").is_some() {
+                return Err("FM1_LIVE_MODE and FM1_LIVE_RESERVE_MS require FM1_LIVE_REPORT".into());
             }
             return Ok(None);
         };
@@ -115,6 +123,14 @@ impl Report {
             Err(std::env::VarError::NotPresent) => Mode::Window,
             Err(e) => return Err(e.to_string()),
         };
+        let reserve_ms = match std::env::var("FM1_LIVE_RESERVE_MS") {
+            Ok(v) => parse_reserve_ms(&v).ok_or("FM1_LIVE_RESERVE_MS must be 0, 600 or 1500")?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(e) => return Err(e.to_string()),
+        };
+        if reserve_ms != 0 && mode == Mode::Uncapped {
+            return Err("A playback reserve requires window or audio-only mode".into());
+        }
         let duration_ms = match std::env::var("FM1_LIVE_MS") {
             Ok(v) => v.parse::<u64>().ok().filter(|n| (5000..=120000).contains(n)).ok_or("FM1_LIVE_MS must be 5000..120000")?,
             Err(_) => 60000,
@@ -123,6 +139,8 @@ impl Report {
             path: PathBuf::from(path),
             duration_ms,
             mode,
+            reserve_ms,
+            ready_wall_ms: None,
             timing: Timing::default(),
             thread_start_ns: None,
             csv: format!("{HEADER}\n"),
@@ -132,6 +150,11 @@ impl Report {
         }))
     }
     pub fn start_thread_clock(&mut self) { self.thread_start_ns = thread_cpu_ns(); }
+    pub fn ready(&mut self, start: Instant) {
+        if self.ready_wall_ms.is_none() {
+            self.ready_wall_ms = Some(start.elapsed().as_millis() as u64);
+        }
+    }
     pub fn produced(&mut self, pcm: &[i16]) {
         self.generated_frames += (pcm.len() / 2) as u64;
         if pcm.iter().any(|&v| v != 0) { self.nonzero_batches += 1; }
@@ -161,6 +184,9 @@ impl Report {
         row.push(thread_cpu.map(|ns| ns.to_string()).unwrap_or_default());
         row.push(m.cpu.insn_count.to_string());
         row.push(m.cpu1.as_ref().map(|c| c.insn_count).unwrap_or(0).to_string());
+        row.push(self.reserve_ms.to_string());
+        row.push(d.prefill_callbacks.load(Relaxed).to_string());
+        row.push(self.ready_wall_ms.map(|ms| ms.to_string()).unwrap_or_default());
         debug_assert_eq!(row.len(), HEADER.split(',').count());
         writeln!(&mut self.csv, "{}", row.join(",")).unwrap();
     }
@@ -184,6 +210,32 @@ mod tests {
             timing.record(p, Instant::now());
         }
         assert!(timing.buckets.iter().all(|b| b.calls == 1));
+    }
+
+    #[test]
+    fn reserve_thresholds_and_startup_gate() {
+        for ms in [0, 600, 1500] {
+            assert_eq!(parse_reserve_ms(&ms.to_string()), Some(ms));
+            let ring = AudioRing::new(true, ms);
+            let threshold = 2 * (44_100usize * ms as usize / 1000);
+            assert_eq!(ring.cap_samples(), threshold + 22_050);
+            assert_eq!(ring.waits_for_prefill(), ms != 0);
+            assert!(!ring.started.load(Relaxed));
+            if ms != 0 {
+                assert!(!ring.publish_ready(threshold - 2));
+                assert!(ring.waits_for_prefill());
+            }
+            assert!(ring.publish_ready(threshold.max(2)));
+            assert!(!ring.waits_for_prefill());
+            assert!(ring.started.load(Relaxed));
+            // No second startup gate if the queue subsequently empties.
+            ring.publish_ready(0);
+            assert!(!ring.waits_for_prefill());
+            assert!(ring.started.load(Relaxed));
+        }
+        for bad in ["", "-1", "80", "599", "1501", "10000000"] {
+            assert_eq!(parse_reserve_ms(bad), None);
+        }
     }
 
     #[test]

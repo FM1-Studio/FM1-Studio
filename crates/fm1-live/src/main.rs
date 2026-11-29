@@ -841,6 +841,43 @@ struct AudioRing {
     /// longer answering): the emulation goes by the clock instead.
     dead: AtomicBool,
     diag: Option<live_report::AudioCounters>,
+    // Nonzero only in the opt-in reserve experiment; units are interleaved i16 samples.
+    prefill_samples: usize,
+}
+
+impl AudioRing {
+    fn new(diagnostic: bool, reserve_ms: u32) -> Self {
+        let prefill_samples = 2 * (44_100usize * reserve_ms as usize / 1000);
+        let q = if prefill_samples == 0 { VecDeque::new() }
+            else { VecDeque::with_capacity(prefill_samples + 44_100 * 2 / 4) };
+        Self {
+            q: Mutex::new(q),
+            started: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
+            dead: AtomicBool::new(false),
+            diag: diagnostic.then(live_report::AudioCounters::default),
+            prefill_samples,
+        }
+    }
+
+    fn cap_samples(&self) -> usize {
+        self.prefill_samples + 44_100 * 2 / 4 // 250 ms room above the reserve
+    }
+
+    // Both producer and callback call these under q's mutex. A reserve is
+    // filled only once at startup; never hide later starvation by re-arming it.
+    fn publish_ready(&self, queued_samples: usize) -> bool {
+        if queued_samples >= self.prefill_samples {
+            self.started.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn waits_for_prefill(&self) -> bool {
+        self.prefill_samples != 0 && !self.started.load(Ordering::Relaxed)
+    }
 }
 
 fn start_audio(ring: Arc<AudioRing>, buffer: Option<u32>) -> Result<cpal::Stream, String> {
@@ -890,6 +927,17 @@ fn output_stream(dev: &cpal::Device, config: &cpal::StreamConfig, ring: Arc<Audi
         config,
         move |out: &mut [f32], _| {
             let mut q = ring.q.lock().unwrap();
+            if ring.waits_for_prefill() {
+                // Initial silence is intentional. Do not consume source frames,
+                // advance the resampler, or count this as an underrun.
+                drop(q);
+                out.fill(0.0);
+                if let Some(d) = &ring.diag {
+                    d.prefill_callbacks.fetch_add(1, Ordering::Relaxed);
+                    d.callback(out, channels, 0);
+                }
+                return;
+            }
             let mut starved = false;
             let mut missing = 0u64;
             for frame in out.chunks_mut(channels) {
@@ -1799,7 +1847,8 @@ fn main() {
     });
     let live_diagnostic = live_report.is_some();
     let live_mode = live_report.as_ref().map_or(live_report::Mode::Window, |d| d.mode);
-    if live_diagnostic { eprintln!("live diagnostics mode: {}", live_mode.name()); }
+    let reserve_ms = live_report.as_ref().map_or(0, |d| d.reserve_ms);
+    if live_diagnostic { eprintln!("live diagnostics mode: {}, reserve: {reserve_ms} ms", live_mode.name()); }
     if live_diagnostic {
         if o.exclusive || o.flash.is_some() || o.usb || o.midi != "none" || m.soc.board != fm1_soc::Board::Fm1 {
             eprintln!("live diagnostics require FM-1, shared output, --midi none, no --flash or --usb");
@@ -1811,9 +1860,7 @@ fn main() {
         }
     }
 
-    let ring = Arc::new(AudioRing { q: Mutex::new(VecDeque::new()), started: AtomicBool::new(false), underruns: AtomicU64::new(0), dead: AtomicBool::new(false),
-        diag: live_diagnostic.then(live_report::AudioCounters::default),
-    });
+    let ring = Arc::new(AudioRing::new(live_diagnostic, reserve_ms));
     #[cfg(windows)]
     let exclusive_on = o.exclusive
         && match exclusive::start(ring.clone()) {
@@ -1880,7 +1927,7 @@ fn main() {
         let (ring, lcd, leds, pads, status, quit) = (ring.clone(), lcd.clone(), leds.clone(), pads.clone(), status.clone(), quit.clone());
         let flash = o.flash.clone();
         let recorder = recorder.clone();
-        let floor_ms = o.latency_ms;
+        let floor_ms = if reserve_ms == 0 { o.latency_ms } else { reserve_ms as f64 };
         std::thread::spawn(move || {
             let _priority = high_priority();
             let start = Instant::now();
@@ -1917,7 +1964,7 @@ fn main() {
                 let buffered = ring.q.lock().unwrap().len() as f64 / 88.2;
                 // an underrun: a little more queued from now on; a calm while: a little less
                 let u = ring.underruns.load(Ordering::Relaxed);
-                target.update(u > underruns_seen, Instant::now());
+                if reserve_ms == 0 { target.update(u > underruns_seen, Instant::now()); }
                 underruns_seen = u;
                 // the audio stream died (the exclusive one, a device unplugged): the clock paces
                 // the emulation from here, so it does not stop waiting for a device that is gone
@@ -1974,8 +2021,10 @@ fn main() {
                     }
                     let mut q = ring.q.lock().unwrap();
                     q.extend(m.soc.periph.audio.drain(..));
-                    ring.started.store(true, Ordering::Relaxed);
-                    let cap = 44_100 * 2 / 4; // 250 ms
+                    if ring.publish_ready(q.len()) {
+                        if let Some(d) = live_report.as_mut() { d.ready(start); }
+                    }
+                    let cap = ring.cap_samples();
                     if q.len() > cap {
                         let extra = q.len() - cap;
                         if let Some(d) = live_report.as_mut() { d.dropped_frames += (extra / 2) as u64; }
