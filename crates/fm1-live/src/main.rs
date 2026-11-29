@@ -633,6 +633,20 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
         let (dir, step) = v.split_once(',').unwrap_or((&v, "40"));
         (dir.to_string(), step.parse().ok().filter(|&s| s > 0).unwrap_or(40))
     });
+    let detail_profile_path = std::env::var_os("FM1_DETAIL_PROFILE_JSON");
+    #[cfg(not(feature = "detail-profile"))]
+    if detail_profile_path.is_some() {
+        eprintln!("FM1_DETAIL_PROFILE_JSON requires the separate detail-profile build");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "detail-profile")]
+    if detail_profile_path.is_some() {
+        if m.cpu.profile || sample || panel || film.is_some() || std::env::var_os("FM1_BENCH_TRACE").is_some() {
+            eprintln!("detail profiling must run separately from route/PC/panel/trace profiling");
+            std::process::exit(2);
+        }
+        fm1_core::detail_profile::prepare();
+    }
     let host_profile_path = std::env::var_os("FM1_HOST_PROFILE_JSON");
     #[cfg(not(feature = "host-profile"))]
     if host_profile_path.is_some() {
@@ -674,6 +688,10 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
         }
         if steady.is_none() && m.soc.periph.ms() >= warmup {
             steady = Some((Instant::now(), m.soc.periph.ms()));
+            #[cfg(feature = "detail-profile")]
+            if detail_profile_path.is_some() {
+                fm1_core::detail_profile::start();
+            }
             #[cfg(feature = "host-profile")]
             if host_profile_path.is_some() {
                 fm1_soc::machine::host_profile::start();
@@ -712,6 +730,12 @@ fn bench(o: &Opts, ms: u64, theme: &'static panel::Theme) {
     }
     let wall = t.elapsed().as_secs_f64();
     let steady_rt = steady.map(|(t, start)| (m.soc.periph.ms() - start) as f64 / 1000.0 / t.elapsed().as_secs_f64());
+    #[cfg(feature = "detail-profile")]
+    if let Some(path) = detail_profile_path {
+        let (_, start_ms) = steady.expect("detail profile requires a nonempty steady interval");
+        let p = fm1_core::detail_profile::finish_json(start_ms, m.soc.periph.ms()).expect("detail profile started");
+        std::fs::write(path, p).expect("write detail profile JSON");
+    }
     #[cfg(feature = "host-profile")]
     if let Some(path) = host_profile_path {
         let (_, start_ms) = steady.expect("host profile requires a nonempty steady interval");

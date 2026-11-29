@@ -6,7 +6,7 @@ param(
     [string]$Output = '',
     [string]$FirmwareDir = '',
     [ValidateRange(1,5)][int]$Rounds = 1,
-    [ValidateSet('Diagnostic','Performance','HostProfile')][string]$Mode = 'Diagnostic',
+    [ValidateSet('Diagnostic','Performance','HostProfile','DetailProfile')][string]$Mode = 'Diagnostic',
     [switch]$KeepAudio
 )
 $ErrorActionPreference = 'Stop'
@@ -124,7 +124,7 @@ try {
             $pcm = Join-Path $out "$name.pcm"
             $stdout = Join-Path $out "$name.stdout.log"
             $stderr = Join-Path $out "$name.stderr.log"
-            foreach ($key in @('FM1_BENCH_KEYS','FM1_BENCH_NOKEYS','FM1_BENCH_ROUTES','FM1_BENCH_PANEL','FM1_HOST_PROFILE_JSON')) {
+            foreach ($key in @('FM1_BENCH_KEYS','FM1_BENCH_NOKEYS','FM1_BENCH_ROUTES','FM1_BENCH_PANEL','FM1_HOST_PROFILE_JSON','FM1_DETAIL_PROFILE_JSON')) {
                 Remove-Item -LiteralPath ("Env:" + $key) -ErrorAction SilentlyContinue
             }
             if ($c.Keys) { $env:FM1_BENCH_KEYS=$c.Keys } else { $env:FM1_BENCH_NOKEYS='1' }
@@ -136,7 +136,9 @@ try {
             $env:FM1_BENCH_JSON=$json
             $env:FM1_BENCH_WAV=$pcm
             $hostJson = Join-Path $out "$name.host.json"
-            if ($Mode -eq 'HostProfile') { $env:FM1_HOST_PROFILE_JSON=$hostJson }
+            $detailJson = Join-Path $out "$name.detail.json"
+            if ($Mode -in @('HostProfile','DetailProfile')) { $env:FM1_HOST_PROFILE_JSON=$hostJson }
+            if ($Mode -eq 'DetailProfile') { $env:FM1_DETAIL_PROFILE_JSON=$detailJson }
             $argsLine = '--fwsc "' + $fw[$c.Id].Path + '" --mhz ' + $c.MHz + ' --bench 12000'
             # Keep our own process handle: Start-Process -PassThru can return a null
             # ExitCode on Windows PowerShell 5.1 even after WaitForExit.
@@ -179,7 +181,8 @@ try {
                 if (-not $KeepAudio) { Remove-Item -LiteralPath $pcm -Force }
             } elseif ($status -eq 'ok') { $status='missing-pcm' }
             if ($status -eq 'ok' -and ($null -eq $m -or $m.emulatedMs -lt 12000)) { $status='incomplete' }
-            if ($Mode -eq 'HostProfile' -and $status -eq 'ok' -and -not (Test-Path -LiteralPath $hostJson)) { $status='missing-host-profile' }
+            if ($Mode -in @('HostProfile','DetailProfile') -and $status -eq 'ok' -and -not (Test-Path -LiteralPath $hostJson)) { $status='missing-host-profile' }
+            if ($Mode -eq 'DetailProfile' -and $status -eq 'ok' -and -not (Test-Path -LiteralPath $detailJson)) { $status='missing-detail-profile' }
             $row=[pscustomobject][ordered]@{
                 name=$name; firmware=$c.Id; mhz=$c.MHz; profile=$c.Profile; status=$status; exitCode=$exitCode
                 emulatedMs=$m.emulatedMs; realtime=$m.realtime; steadyRealtime=$m.steadyRealtime

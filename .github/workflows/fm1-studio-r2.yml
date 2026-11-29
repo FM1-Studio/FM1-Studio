@@ -1,0 +1,65 @@
+name: FM1 Studio R2 Native Detail Profile
+on:
+  push:
+    branches: ['research/performance-r2']
+    paths:
+      - '.github/workflows/fm1-studio-r2.yml'
+      - 'tools/Run-FM1-R2*'
+      - 'tools/fm1-studio-diagnostic.ps1'
+      - 'crates/fm1-core/**'
+      - 'crates/fm1-live/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build uninstrumented emulator
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/
+      - name: Test core and sampled profiler
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'fm1-sid/web/sidplayer.fwsc' -PathType Leaf)) { throw 'Required pinned SID test fixture missing' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc --features fm1-core/detail-profile,fm1-soc/host-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build instrumented emulator
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live --features detail-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/fm1-live-detail.exe
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-R2.ps1, tools/Run-FM1-R2.bat, docs/fm1-studio-r2.md, LICENSE stage/
+          & ./stage/fm1-live.exe --version | Set-Content stage/BUILD.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content stage/BUILD.txt "FM1 Studio R2 native detail; source commit $env:GITHUB_SHA"
+      - name: Validate profile and exact PCM on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-R2.ps1 -Output "$env:RUNNER_TEMP\fm1-r2-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware" -Rounds 1 -ProfileRounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-R2-CI-Results
+          path: ${{ runner.temp }}/fm1-r2-smoke/
+          if-no-files-found: warn
+      - name: Upload portable diagnostic package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-R2-NativeProfile-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30

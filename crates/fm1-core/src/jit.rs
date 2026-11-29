@@ -517,6 +517,8 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
 /// # Safety
 /// `code` must come from `Jit::entry` for this bus type and the memory `mem` describes.
 pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool) -> (u32, *mut u64, bool) {
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(cpu.core_id, crate::detail_profile::Region::JitRun, cpu.pc);
     // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
     let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
     let mut ctx = Ctx {
@@ -534,7 +536,11 @@ pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, me
         code_version: bus.code_writes(),
     };
     let f: CodeFn = unsafe { std::mem::transmute(code) };
-    let k = f(cpu as *mut Cpu, &mut ctx, mem.ram, mem.xip, limit, mem.ram_code);
+    let k = {
+        #[cfg(feature = "detail-profile")]
+        let _span = crate::detail_profile::span(cpu.core_id, crate::detail_profile::Region::JitCode, cpu.pc);
+        f(cpu as *mut Cpu, &mut ctx, mem.ram, mem.xip, limit, mem.ram_code)
+    };
     if ctx.pred[0] != 0 {
         // (as the if-else op put it there)
         let (te, ee, ts) = (ctx.pred[0], ctx.pred[1], ctx.pred[2]);
@@ -581,6 +587,8 @@ code_abi! {
 fn h_read<B: Bus>(ctx: *mut Ctx, addr: u32, idx: u32, w: u32) -> u32 {
     // SAFETY: ctx is the live context `run` passed in; the bus pointer is the caller's &mut B.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::ReadHelper, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);
@@ -601,6 +609,8 @@ code_abi! {
 fn h_write<B: Bus>(ctx: *mut Ctx, addr: u32, v: u32, idx: u32, w: u32) {
     // SAFETY: as h_read.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::WriteHelper, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);
@@ -623,6 +633,8 @@ code_abi! {
 fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next_pc: u32) -> u64 {
     // SAFETY: as h_read; `op` points at a Fast the Jit keeps unchanged as long as this code (`Kept`).
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::OpHelper, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let cpu = unsafe { &mut *ctx.cpu };
     unsafe { sync(ctx, bus, idx) };
@@ -650,6 +662,8 @@ code_abi! {
 fn h_op_quiet<const PROF: bool>(ctx: *mut Ctx, op: *const Fast, _idx: u32, _next_pc: u32) -> u64 {
     // SAFETY: as h_op.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::QuietHelper, 0);
     let cpu = unsafe { &mut *ctx.cpu };
     if PROF {
         cpu.profile_helper(unsafe { &*op });
@@ -691,6 +705,8 @@ code_abi! {
 fn h_pair<B: Bus>(ctx: *mut Ctx) -> u32 {
     // SAFETY: as h_read.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::PairHelper, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     if ctx.inside != 0 {
         // (the construct goes on after the pair: interrupts wait)
@@ -743,6 +759,8 @@ code_abi! {
 /// A RAM body's guard when its count is not `Ctx::ver`: is the snapshot what memory holds?
 fn h_ram_ok<B: Bus>(ctx: *mut Ctx, guard: *mut RamGuard) -> u32 {
     let ctx = unsafe { &mut *ctx };
+    #[cfg(feature = "detail-profile")]
+    let _span = crate::detail_profile::span(unsafe { (*ctx.cpu).core_id }, crate::detail_profile::Region::RamGuard, 0);
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let guard = unsafe { &mut *guard };
     let version = bus.code_writes();

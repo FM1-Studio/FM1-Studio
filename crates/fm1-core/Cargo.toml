@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 fm1-isa = { path = "../fm1-isa" }
+
+[features]
+# Optional scoped native benchmark sampling; absent from standard builds.
+detail-profile = []

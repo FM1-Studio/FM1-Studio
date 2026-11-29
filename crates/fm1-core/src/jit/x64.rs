@@ -49,6 +49,8 @@ struct Gen<'a> {
     stops: bool,
     /// emitting a probe copy (`emit_ops`): the block's instructions
     probe_copy: Option<u32>,
+    #[cfg(feature = "detail-profile")]
+    traffic: crate::detail_profile::Traffic,
 }
 
 fn icond(c: Cond) -> Cc {
@@ -69,10 +71,22 @@ fn icond(c: Cond) -> Cc {
 
 impl Gen<'_> {
     fn ld_reg(&mut self, d: Reg, r: u8) {
+        #[cfg(feature = "detail-profile")]
+        { self.traffic.loads[(r & 15) as usize] += 1; }
         self.a.ld(d, m(CPU, off_reg(r) as i32));
     }
     fn st_reg(&mut self, s: Reg, r: u8) {
+        #[cfg(feature = "detail-profile")]
+        { self.traffic.stores[(r & 15) as usize] += 1; }
         self.a.st(m(CPU, off_reg(r) as i32), s);
+    }
+    fn st_reg_imm(&mut self, r: u8, v: u32) {
+        #[cfg(feature = "detail-profile")]
+        {
+            self.traffic.stores[(r & 15) as usize] += 1;
+            self.traffic.immediate_stores += 1;
+        }
+        self.a.st_imm(m(CPU, off_reg(r) as i32), v);
     }
     fn ld_sp(&mut self, d: Reg) {
         self.a.ld(d, m(CPU, off_sp() as i32));
@@ -137,6 +151,8 @@ impl Gen<'_> {
         }
     }
     fn call(&mut self, f: u64) {
+        #[cfg(feature = "detail-profile")]
+        { self.traffic.helper_sites += 1; }
         self.a.mov_ri64(R11, f);
         self.a.call_r(R11);
     }
@@ -392,6 +408,8 @@ impl Gen<'_> {
         self.a.cmp_m_i8(m(RSP, STOPI), ins as i8);
         self.a.jcc(Cc::Ne, skip);
         for r in 0..16u8 {
+            #[cfg(feature = "detail-profile")]
+            { self.traffic.probe_loads += 1; }
             self.a.ld(R10, m(CPU, off_reg(r) as i32));
             self.a.cmp_rm(R10, m(CPU, off_probe(r as u32) as i32));
             self.a.jcc(Cc::Ne, on);
@@ -461,7 +479,7 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
     match fast {
         Fast::Nop => {}
         Fast::MovI { d, v } => {
-            g.a.st_imm(m(CPU, off_reg(d) as i32), v);
+            g.st_reg_imm(d, v);
         }
         Fast::Mov { d, s } => {
             g.ld_reg(RAX, s);
@@ -915,8 +933,8 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.st_reg(RCX, dl);
         }
         Fast::Mov2I { dh, dl, v } => {
-            g.a.st_imm(m(CPU, off_reg(dl) as i32), v);
-            g.a.st_imm(m(CPU, off_reg(dh) as i32), ((v as i32) >> 31) as u32);
+            g.st_reg_imm(dl, v);
+            g.st_reg_imm(dh, ((v as i32) >> 31) as u32);
         }
         Fast::BitExt { d, s, p, l, signed } => {
             let (p, l) = (p & 31, l & 31);
@@ -1125,6 +1143,8 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
         kept,
         stops: stops.is_some(),
         probe_copy: None,
+        #[cfg(feature = "detail-profile")]
+        traffic: crate::detail_profile::Traffic::default(),
     };
     // a block a probe copy can serve (as the AArch64 code): plain ops, one instruction each
     // and that ends where the runner's block from the stop would: at a jump, or short of the
@@ -1168,6 +1188,8 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
             g.a.alu_ri(Alu::Cmp, R11, pc0);
             g.a.jcc(Cc::Ne, inside);
             for r in 0..16u8 {
+                #[cfg(feature = "detail-profile")]
+                { g.traffic.probe_loads += 1; }
                 g.a.ld(R10, m(CPU, off_reg(r) as i32));
                 g.a.cmp_rm(R10, m(CPU, off_probe(r as u32) as i32));
                 g.a.jcc(Cc::Ne, on);
@@ -1264,5 +1286,7 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
         g.a.pop(r);
     }
     g.a.ret();
+    #[cfg(feature = "detail-profile")]
+    crate::detail_profile::emission(pc0, stops.is_some(), probe_ok, insns(ops) + then.len() as u32, g.a.here(), g.traffic);
     Some((g.a.finish(), body))
 }

@@ -23,3 +23,5 @@ rfd = "0.15"
 
 [features]
 host-profile = ["fm1-soc/host-profile"]
+
+detail-profile = ["fm1-core/detail-profile", "host-profile"]

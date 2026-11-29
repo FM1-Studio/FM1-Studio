@@ -19,6 +19,8 @@ use fm1_isa::{DecodeError, Instruction};
 ///
 /// Width-specific accessors keep MMIO side effects honest: a byte read must
 /// not silently widen into a word read of a peripheral register.
+#[cfg(feature = "detail-profile")]
+pub mod detail_profile;
 #[cfg(native_jit)]
 mod jit;
 #[cfg(all(native_jit, target_arch = "aarch64"))]
@@ -643,6 +645,8 @@ impl Cpu {
     /// needs `step`.
     #[inline]
     pub fn run_fast<B: Bus>(&mut self, bus: &mut B, budget: u32) -> Result<(u32, bool), CoreError> {
+        #[cfg(feature = "detail-profile")]
+        let _span = detail_profile::span(self.core_id, detail_profile::Region::RunFast, self.pc);
         if self.stop_pc != 0 {
             return self.run_stretch(bus, budget);
         }
@@ -1186,6 +1190,8 @@ impl Cpu {
     /// neither, or its first instruction needs `step`.
     #[inline]
     fn block_at<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Result<Option<(usize, u32, u32)>, CoreError> {
+        #[cfg(feature = "detail-profile")]
+        let _span = detail_profile::span(self.core_id, detail_profile::Region::BlockLookup, pc);
         let xip = (0x0200_0000..0x0400_0000).contains(&pc);
         if !xip && (self.no_ram_blocks || ram_code(bus, pc).is_none()) {
             return Ok(None);
@@ -1613,6 +1619,8 @@ impl Cpu {
     /// Fetch/decode/execute one instruction, decoded from an 8-byte window (`fetch_at`; the
     /// longest pi32v2 instruction is 6): above a shorter one's bytes it holds what follows.
     fn step_one<B: Bus>(&mut self, bus: &mut B) -> Result<(), CoreError> {
+        #[cfg(feature = "detail-profile")]
+        let _span = detail_profile::span(self.core_id, detail_profile::Region::StepOne, self.pc);
         let slot = self.fetch(bus)?;
         let l = self.icache[slot];
         let next_pc = self.pc + l.len as u32;
