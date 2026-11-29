@@ -169,6 +169,14 @@ impl Asm {
     pub fn test_ri(&mut self, r: Reg, imm: u32) { self.rr(None, false, &[0xf7], 0, r, false); self.d(imm); }
     pub fn imul(&mut self, d: Reg, s: Reg) { self.rr(None, false, &[0x0f, 0xaf], d, s, false); }
     pub fn not(&mut self, r: Reg) { self.rr(None, false, &[0xf7], 2, r, false); }
+    pub fn neg(&mut self, r: Reg) { self.rr(None, false, &[0xf7], 3, r, false); }
+    /// Sign-extend eax into edx:eax (32-bit dividend).
+    pub fn cdq(&mut self) { self.b(0x99); }
+    /// Divide edx:eax by a 32-bit register, quotient eax, remainder edx.
+    /// Caller must exclude zero and signed MIN/-1.
+    pub fn div32(&mut self, r: Reg, signed: bool) {
+        self.rr(None, false, &[0xf7], if signed { 7 } else { 6 }, r, false);
+    }
     pub fn sh_cl(&mut self, op: Sh, r: Reg) { self.rr(None, false, &[0xd3], op as u8, r, false); }
     pub fn sh_i(&mut self, op: Sh, r: Reg, n: u8) { self.rr(None, false, &[0xc1], op as u8, r, false); self.b(n); }
     pub fn sh_i64(&mut self, op: Sh, r: Reg, n: u8) { self.rr(None, true, &[0xc1], op as u8, r, false); self.b(n); }
@@ -268,6 +276,11 @@ mod tests {
             ("test ecx, 1", Box::new(|a| a.test_ri(RCX, 1)), &[0xf7, 0xc1, 1, 0, 0, 0]),
             ("imul eax, ecx", Box::new(|a| a.imul(RAX, RCX)), &[0x0f, 0xaf, 0xc1]),
             ("not ecx", Box::new(|a| a.not(RCX)), &[0xf7, 0xd1]),
+            ("neg eax", Box::new(|a| a.neg(RAX)), &[0xf7, 0xd8]),
+            ("cdq", Box::new(|a| a.cdq()), &[0x99]),
+            ("div ecx", Box::new(|a| a.div32(RCX, false)), &[0xf7, 0xf1]),
+            ("idiv ecx", Box::new(|a| a.div32(RCX, true)), &[0xf7, 0xf9]),
+            ("idiv r11d", Box::new(|a| a.div32(R11, true)), &[0x41, 0xf7, 0xfb]),
             ("shl eax, cl", Box::new(|a| a.sh_cl(Sh::Shl, RAX)), &[0xd3, 0xe0]),
             ("shr eax, cl", Box::new(|a| a.sh_cl(Sh::Shr, RAX)), &[0xd3, 0xe8]),
             ("sar eax, cl", Box::new(|a| a.sh_cl(Sh::Sar, RAX)), &[0xd3, 0xf8]),

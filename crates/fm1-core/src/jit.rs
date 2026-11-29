@@ -2812,6 +2812,36 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn x64_division_edge_cases_and_register_aliases() {
+        let values = [0u32, 1, 2, 3, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_fffe, u32::MAX];
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        let mut jit = Jit::new(false).unwrap();
+        let mut id = 0;
+        for k in 0..4 {
+            for (d, a, b) in [(0,1,2), (1,1,2), (2,1,2), (0,1,1), (1,1,1), (15,14,13)] {
+                let fast = Fast::Div { d, a, b, k };
+                let code = hot(&mut jit, id, 0, &[op(fast)], &mem);
+                id += 1;
+                for x in values {
+                    for y in values {
+                        let mut cpu = Cpu::new(0);
+                        cpu.regs = [0x1234_5678; 16];
+                        cpu.regs[a as usize] = x;
+                        cpu.regs[b as usize] = y;
+                        let mut expected = Cpu::new(0);
+                        expected.regs = cpu.regs;
+                        expected.pc = expected.exec_fast(&mut Memory::new(), fast, 2).unwrap_or(2);
+                        assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1);
+                        assert_eq!((cpu.regs, cpu.pc), (expected.regs, expected.pc), "kind {k}, {d}/{a}/{b}, {x:#x}, {y:#x}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Every micro-op the compilers emit inline (and some through the executor), each alone in a block, from random registers
     /// (floats among them: NaN, both zeros, infinities, out of the integers' range): compiled
     /// code and the interpreter must leave the same registers, sp, rets, pc, memory and interrupt

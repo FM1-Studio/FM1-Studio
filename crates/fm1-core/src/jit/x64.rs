@@ -528,6 +528,40 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             }
             g.st_reg(RAX, d);
         }
+        // CPU0-only experiment: division and remainder are pure register ops.
+        // Leave CPU1's helper in place: it marks stop_io during the idle probe,
+        // and removing that boundary could alter interleaving. Flag-live
+        // instructions still use the existing careful path, as on AArch64.
+        Fast::Div { d, a, b, k } if !g.stops => {
+            let zero = g.a.label();
+            let divide = g.a.label();
+            let done = g.a.label();
+            g.ld_reg(RAX, a);
+            g.ld_reg(RCX, b);
+            g.a.test_rr(RCX, RCX);
+            g.a.jcc(Cc::E, zero);
+            let signed = matches!(k, 0 | 2);
+            if signed {
+                // -1 is handled directly, so x86 IDIV never traps on MIN/-1.
+                // The guest defines wrapping division and a zero remainder.
+                g.a.alu_ri(Alu::Cmp, RCX, u32::MAX);
+                g.a.jcc(Cc::Ne, divide);
+                if k == 0 { g.a.neg(RAX); } else { g.a.mov_ri(RAX, 0); }
+                g.a.jmp(done);
+                g.a.bind(divide);
+                g.a.cdq();
+            } else {
+                g.a.bind(divide);
+                g.a.mov_ri(RDX, 0);
+            }
+            g.a.div32(RCX, signed);
+            if k >= 2 { g.a.mov_rr(RAX, RDX); }
+            g.a.jmp(done);
+            g.a.bind(zero);
+            g.a.mov_ri(RAX, 0);
+            g.a.bind(done);
+            g.st_reg(RAX, d);
+        }
         Fast::MinMax { d, a, b, kind } => {
             g.ld_reg(RAX, a);
             g.ld_reg(RCX, b);
