@@ -147,6 +147,7 @@ impl Asm {
 
     // ---------------------------------------------------------------- arithmetic
     pub fn alu_rr(&mut self, op: Alu, d: Reg, s: Reg) { self.rr(None, false, &[0x01 + 8 * op as u8], s, d, false); }
+    pub fn alu_rr64(&mut self, op: Alu, d: Reg, s: Reg) { self.rr(None, true, &[0x01 + 8 * op as u8], s, d, false); }
     pub fn alu_ri(&mut self, op: Alu, d: Reg, imm: u32) {
         if (imm as i32 as i64) == (imm as i8 as i64) {
             self.rr(None, false, &[0x83], op as u8, d, false);
@@ -257,6 +258,8 @@ mod tests {
             ("lea edx, [r14 + 0x100]", Box::new(|a| a.lea(RDX, m(R14, 0x100))), &[0x41, 0x8d, 0x96, 0, 1, 0, 0]),
             ("lea eax, [r13]", Box::new(|a| a.lea(RAX, m(R13, 0))), &[0x41, 0x8d, 0x45, 0x00]),
             ("add eax, ecx", Box::new(|a| a.alu_rr(Alu::Add, RAX, RCX)), &[0x01, 0xc8]),
+            ("add rax, rdx", Box::new(|a| a.alu_rr64(Alu::Add, RAX, RDX)), &[0x48, 0x01, 0xd0]),
+            ("sub rax, rdx", Box::new(|a| a.alu_rr64(Alu::Sub, RAX, RDX)), &[0x48, 0x29, 0xd0]),
             ("sub ecx, eax", Box::new(|a| a.alu_rr(Alu::Sub, RCX, RAX)), &[0x29, 0xc1]),
             ("and eax, ecx", Box::new(|a| a.alu_rr(Alu::And, RAX, RCX)), &[0x21, 0xc8]),
             ("or eax, ecx", Box::new(|a| a.alu_rr(Alu::Or, RAX, RCX)), &[0x09, 0xc8]),

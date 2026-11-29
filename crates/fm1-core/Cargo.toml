@@ -17,3 +17,6 @@ special-pair-helpers = []
 
 # Experimental direct x64 immediate 64-bit pair shifts; preserve sync boundary.
 native-pair-shifts = []
+
+# Experimental inline no-stall Core1Bus boundary for native pair shifts.
+native-core1-boundary = ["native-pair-shifts"]

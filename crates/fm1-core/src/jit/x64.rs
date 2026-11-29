@@ -156,6 +156,70 @@ impl Gen<'_> {
         self.a.mov_ri64(R11, f);
         self.a.call_r(R11);
     }
+    // R5G: emit exactly the no-stall branch of Core1Bus::add_ticks,
+    // preserving the existing sync index, saturated budget and exit checks.
+    // Read the live bus and Soc pointers from this invocation, not the
+    // addresses of a previous runner's stack locals. Nonzero stalls and
+    // buses that do not opt in retain the Rust R5E boundary.
+    #[cfg(feature = "native-core1-boundary")]
+    fn core1_shift_boundary<B: Bus>(&mut self, idx: u32, l: crate::JitCore1BoundaryLayout) {
+        use super::Ctx;
+        let slow = self.a.label();
+        let no_sync = self.a.label();
+        let budget_ok = self.a.label();
+        let no_stop = self.a.label();
+        let brk = self.a.label();
+        let done = self.a.label();
+        let synced = m(CTX, std::mem::offset_of!(Ctx, synced) as i32);
+        self.a.ld64(R10, m(CTX, std::mem::offset_of!(Ctx, bus) as i32));
+        self.a.ld64(R11, m(R10, l.bus_soc));
+        self.a.ld64(RAX, m(R11, l.stall));
+        self.a.test_rr64(RAX, RAX);
+        self.a.jcc(Cc::Ne, slow);
+
+        self.idx(RDX, idx);
+        self.a.ld(RCX, m(CTX, std::mem::offset_of!(Ctx, extra) as i32));
+        self.a.alu_rr(Alu::Add, RDX, RCX);
+        self.a.ld(RCX, synced);
+        self.a.alu_rr(Alu::Cmp, RDX, RCX);
+        self.a.jcc(Cc::Be, no_sync);
+        self.a.st(synced, RDX);
+        self.a.alu_rr(Alu::Sub, RDX, RCX); // zero-extended tick delta
+
+        self.a.ld64(RAX, m(R10, l.spent));
+        self.a.alu_rr64(Alu::Add, RAX, RDX);
+        self.a.st64(m(R10, l.spent), RAX);
+        self.a.ld64(RAX, m(R10, l.budget));
+        self.a.alu_rr64(Alu::Sub, RAX, RDX);
+        self.a.jcc(Cc::Ae, budget_ok);
+        self.a.mov_ri(RAX, 0); // saturating_sub
+        self.a.bind(budget_ok);
+        self.a.st64(m(R10, l.budget), RAX);
+        self.a.bind(no_sync);
+
+        self.a.cmp_m_i8(m(CPU, off_stop_pc() as i32), 0);
+        self.a.jcc(Cc::E, no_stop);
+        self.a.st_imm(m(CPU, off_stop_io() as i32), 1);
+        self.a.bind(no_stop);
+        self.a.st_imm(m(CTX, OFF_BRK as i32 + 4), 2); // irq unknown
+        self.a.ld64(RAX, m(R10, l.budget));
+        self.a.alu_ri64(Alu::Cmp, RAX, 1);
+        self.a.jcc(Cc::Be, brk);
+        self.a.ld64(RAX, m(R11, l.code_writes));
+        // Core1Bus always returns Some; Ctx.ver is that entry counter.
+        self.a.cmp_rm64(RAX, m(CTX, OFF_VER as i32));
+        self.a.jcc(Cc::E, done);
+        self.a.bind(brk);
+        self.a.st_imm(m(CTX, OFF_BRK as i32), 1);
+        self.a.jmp(done);
+
+        self.a.bind(slow);
+        self.a.mov_rr64(RDI, CTX);
+        self.idx(RSI, idx);
+        self.call(super::h_native_pair_shift_boundary::<B> as *const () as u64);
+        self.a.bind(done);
+    }
+
     /// eax = DONE + count, then leave
     fn leave(&mut self, count: u32) {
         self.a.lea(RAX, m(DONE, count as i32));
@@ -1045,9 +1109,22 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             let kind = (raw >> 26) & 3;
             let pair = m(CPU, off_reg(lo) as i32);
             let flags = m(CPU, std::mem::offset_of!(crate::Cpu, flags) as i32);
-            g.a.mov_rr64(RDI, CTX);
-            g.idx(RSI, idx);
-            g.call(super::h_native_pair_shift_boundary::<B> as *const () as u64);
+            // SAFETY: the optional layout is an explicit bus-type contract,
+            // not inferred from a CPU id or from another bus's fields.
+            #[cfg(feature = "native-core1-boundary")]
+            let inlined = if let Some(layout) = unsafe { B::jit_core1_boundary_layout() } {
+                g.core1_shift_boundary::<B>(idx, layout);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "native-core1-boundary"))]
+            let inlined = false;
+            if !inlined {
+                g.a.mov_rr64(RDI, CTX);
+                g.idx(RSI, idx);
+                g.call(super::h_native_pair_shift_boundary::<B> as *const () as u64);
+            }
             // The register array is contiguous, little endian, and x64 permits
             // an unaligned 64-bit access to the two u32 elements.
             #[cfg(feature = "detail-profile")]

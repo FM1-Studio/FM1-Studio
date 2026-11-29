@@ -46,6 +46,17 @@ pub struct JitMem {
     pub xip_len: u32,
 }
 
+/// Internal native-JIT layout for the exact Core1Bus tick boundary.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct JitCore1BoundaryLayout {
+    pub bus_soc: i32,
+    pub budget: i32,
+    pub spent: i32,
+    pub stall: i32,
+    pub code_writes: i32,
+}
+
 pub trait Bus {
     fn read8(&mut self, addr: u32) -> u8;
     fn read16(&mut self, addr: u32) -> u16;
@@ -77,6 +88,21 @@ pub trait Bus {
     /// `xip..xip + xip_len` its XIP image (readable), `ram_code` null or a byte for every 4 bytes
     /// of RAM, and for none of them moving or going away while the bus is in use.
     fn jit_mem(&mut self) -> Option<JitMem> {
+        None
+    }
+    /// Internal opt-in for R5G's native Core1Bus no-stall tick boundary.
+    ///
+    /// # Safety
+    /// Returning Some promises that offsets describe Self and its live thin
+    /// Soc reference, with u64 budget/spent in Self and u64 stall/code_writes
+    /// in Soc. For zero stall, add_ticks(n) must do only spent += n and
+    /// budget = budget.saturating_sub(n); next_tick_due is budget <= 1;
+    /// code_writes is always Some(the counter). No side effects, alias of CPU
+    /// state or concurrent mutation. Nonzero stall uses the original helper.
+    /// The layout must remain valid for every instance of this bus type.
+    /// Only the exact Core1Bus and its differential-test stand-in opt in.
+    #[doc(hidden)]
+    unsafe fn jit_core1_boundary_layout() -> Option<JitCore1BoundaryLayout> {
         None
     }
     /// Ticks that can pass before one of them is due.

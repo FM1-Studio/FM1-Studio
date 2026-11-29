@@ -106,6 +106,18 @@ impl Bus for Core1Bus<'_> {
         }
         self.soc.jit_mem()
     }
+    // SAFETY: these are compiler-computed field offsets for this exact
+    // bus type. add_ticks/next_tick_due/code_writes below are the contract.
+    unsafe fn jit_core1_boundary_layout() -> Option<fm1_core::JitCore1BoundaryLayout> {
+        Some(fm1_core::JitCore1BoundaryLayout {
+            bus_soc: std::mem::offset_of!(Self, soc) as i32,
+            budget: std::mem::offset_of!(Self, budget) as i32,
+            spent: std::mem::offset_of!(Self, spent) as i32,
+            stall: std::mem::offset_of!(Soc, core1_ticks) as i32,
+            code_writes: (std::mem::offset_of!(Soc, ram)
+                + std::mem::offset_of!(crate::ram::Ram, code_writes)) as i32,
+        })
+    }
     fn code_writes(&self) -> Option<u64> {
         self.soc.code_writes()
     }

@@ -2909,6 +2909,104 @@ mod tests {
         }
     }
 
+    // Execute the emitted boundary against the existing R5E Rust helper.
+    // Manual CodeFn invocation deliberately varies entry accounting beyond
+    // a normal runner's cap to cover saturation, prior sync and early exit.
+    #[cfg(all(target_arch = "x86_64", feature = "native-core1-boundary"))]
+    #[test]
+    fn native_core1_boundary_matches_r5e_helper() {
+        struct TestSoc { stall: u64, version: u64 }
+        struct TestBus<'a> {
+            soc: &'a mut TestSoc,
+            budget: u64,
+            spent: u64,
+            calls: u32,
+        }
+        impl Bus for TestBus<'_> {
+            fn read8(&mut self, _: u32) -> u8 { unreachable!() }
+            fn read16(&mut self, _: u32) -> u16 { unreachable!() }
+            fn read32(&mut self, _: u32) -> u32 { unreachable!() }
+            fn write8(&mut self, _: u32, _: u8) { unreachable!() }
+            fn write16(&mut self, _: u32, _: u16) { unreachable!() }
+            fn write32(&mut self, _: u32, _: u32) { unreachable!() }
+            fn add_ticks(&mut self, n: u64) {
+                self.calls += 1;
+                let stall = std::mem::take(&mut self.soc.stall);
+                self.spent += n + stall;
+                self.budget = self.budget.saturating_sub(n + stall);
+            }
+            fn next_tick_due(&self) -> bool { self.budget <= 1 }
+            fn code_writes(&self) -> Option<u64> { Some(self.soc.version) }
+            unsafe fn jit_core1_boundary_layout() -> Option<crate::JitCore1BoundaryLayout> {
+                Some(crate::JitCore1BoundaryLayout {
+                    bus_soc: std::mem::offset_of!(Self, soc) as i32,
+                    budget: std::mem::offset_of!(Self, budget) as i32,
+                    spent: std::mem::offset_of!(Self, spent) as i32,
+                    stall: std::mem::offset_of!(TestSoc, stall) as i32,
+                    code_writes: std::mem::offset_of!(TestSoc, version) as i32,
+                })
+            }
+        }
+        let pc = 0x0200_0000;
+        let fast = Fast::Raw { route: 21, raw: 0x0001_e1d0 };
+        let block = [op(Fast::Nop), BOp { len: 4, ..op(fast) }, op(Fast::Nop)];
+        let mut memory = Memory::new();
+        let mem = memory.jit_mem().unwrap();
+        let mut j = Jit::new(false).unwrap();
+        j.stops = true;
+        for _ in 0..HOT {
+            j.entry::<TestBus<'_>>(0, &block, &[], None, pc, &mem, true, false);
+        }
+        let code = j.entry::<TestBus<'_>>(0, &block, &[], None, pc, &mem, true, false).unwrap().code;
+        let f: CodeFn = unsafe { std::mem::transmute(code) };
+
+        for budget in [0u64, 1, 2, 3, 5, 6, 7, 256, u64::MAX] {
+            for stall in [0u64, 1, 20] {
+                for synced in [0u32, 1, 3, 6, 9] {
+                    for extra in [0u32, 2, 5] {
+                        for changed in [false, true] {
+                            for stops in [false, true] {
+                                let go = |native: bool| {
+                                    let mut soc = TestSoc { stall, version: 42 };
+                                    let mut bus = TestBus { soc: &mut soc, budget, spent: 17, calls: 0 };
+                                    let mut cpu = Cpu::new(pc);
+                                    cpu.regs[0] = 0x8765_4321;
+                                    cpu.regs[1] = 0x1234_5678;
+                                    cpu.flags = 0x8000_000f;
+                                    cpu.stop_pc = if stops { pc + 0x100 } else { 0 };
+                                    let version = if changed { 41 } else { 42 };
+                                    let mut ctx = Ctx {
+                                        cpu: &mut cpu, bus: (&mut bus as *mut TestBus<'_>).cast(),
+                                        extra, synced, brk: 0, irq: 0,
+                                        slot: std::ptr::null_mut(), ver: version, stop: 0,
+                                        inside: 0, pred: [0; 3], code_version: Some(version),
+                                    };
+                                    let count = if native {
+                                        f(&mut cpu, &mut ctx, mem.ram, mem.xip, 16, mem.ram_code)
+                                    } else {
+                                        h_native_pair_shift_boundary::<TestBus<'_>>(&mut ctx, 1);
+                                        assert_eq!(cpu.exec_fast(&mut bus, fast, pc + 6), None);
+                                        let count = if ctx.brk != 0 { 2 } else { 3 };
+                                        cpu.pc = pc + if count == 2 { 6 } else { 8 };
+                                        if count == 2 { cpu.stop_rest = 1; }
+                                        count
+                                    };
+                                    let expected_calls = u32::from((!native || stall != 0) && 1 + extra > synced);
+                                    assert_eq!(bus.calls, expected_calls, "native={native}, stall={stall}");
+                                    ((cpu.regs, cpu.flags, cpu.pc, cpu.stop_io, cpu.stop_rest, count),
+                                        (ctx.synced, ctx.brk, ctx.irq, ctx.stop),
+                                        (bus.budget, bus.spent, bus.soc.stall, bus.soc.version))
+                                };
+                                assert_eq!(go(true), go(false),
+                                    "budget={budget} stall={stall} synced={synced} extra={extra} changed={changed} stops={stops}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_runners_stretch_leaves_where_a_call_would_end() {
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
