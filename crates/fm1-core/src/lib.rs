@@ -79,6 +79,18 @@ pub trait Bus {
     fn jit_mem(&mut self) -> Option<JitMem> {
         None
     }
+    /// Optional direct pair transfer for two consecutive aligned u32 words.
+    /// Return a non-null host pointer to eight contiguous ordinary RAM bytes
+    /// only when both read32/write32 operations would have exactly the same
+    /// effect as a little-endian RAM transfer (including no bus side effects,
+    /// no code-write tracking on stores and no device/strict-cost effects).
+    /// The caller has already synchronized ticks. The bytes must remain valid
+    /// across the subsequent read-only bus queries and the single transfer;
+    /// no concurrent access or alias of CPU state is allowed. Otherwise None.
+    /// Default is deliberately conservative, including other bus implementations.
+    fn jit_pair_ram(&mut self, _addr: u32, _store: bool) -> Option<*mut u8> {
+        None
+    }
     /// Ticks that can pass before one of them is due.
     fn tick_room(&self) -> u64 {
         0

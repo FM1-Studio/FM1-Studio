@@ -106,6 +106,16 @@ impl Bus for Core1Bus<'_> {
         }
         self.soc.jit_mem()
     }
+    fn jit_pair_ram(&mut self, addr: u32, store: bool) -> Option<*mut u8> {
+        // Core1Bus::read32/write32 have additional effects when a poll or reset
+        // is pending. A flaky core may misread RAM. Leave all of those paths
+        // (and a nonstandard in-progress core1_load marker) to the executor.
+        if self.soc.flaky_core1.is_some() || self.soc.periph.core1_polls
+            || self.soc.periph.core1_load || self.soc.reset_due() {
+            return None;
+        }
+        self.soc.jit_pair_ram(addr, store)
+    }
     fn code_writes(&self) -> Option<u64> {
         self.soc.code_writes()
     }

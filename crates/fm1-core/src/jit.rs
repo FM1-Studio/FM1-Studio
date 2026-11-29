@@ -701,6 +701,33 @@ fn h_native_pair_shift_boundary<B: Bus>(ctx: *mut Ctx, idx: u32) {
 }
 }
 
+// R5F: check the real bus's explicit ordinary-RAM contract after syncing
+// exactly as h_op did. On failure, h_op runs the complete original operation;
+// sync is idempotent for the same idx, and no brk/irq decision was made early.
+code_abi! {
+#[cfg(all(target_arch = "x86_64", feature = "native-pair-ram"))]
+fn h_native_pair_ram<B: Bus>(ctx: *mut Ctx, addr: u32, idx: u32, store: u32) -> *mut u8 {
+    // SAFETY: the live context and bus pointer, as in h_op.
+    let ctx = unsafe { &mut *ctx };
+    let bus = unsafe { &mut *(ctx.bus as *mut B) };
+    unsafe { sync(ctx, bus, idx) };
+    stop_io(ctx);
+    let Some(ptr) = bus.jit_pair_ram(addr, store != 0) else {
+        return std::ptr::null_mut();
+    };
+    if ptr.is_null() {
+        return ptr;
+    }
+    // Permitted RAM transfers have no bus/IRQ side effects. These queries
+    // are therefore equivalent immediately before or after the transfer.
+    if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
+        ctx.brk = 1;
+    }
+    ctx.irq = 2;
+    ptr
+}
+}
+
 code_abi! {
 /// `h_op` for a `Fast::quiet` op (`cli`, `R = icfg`): CPU state only, so as for an op compiled
 /// inline, no ticks to sync first and nothing due after (it cannot change either).
@@ -2906,6 +2933,134 @@ mod tests {
             expected.exec_fast(&mut Memory::new(), f, 4);
             assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 8, false) }.0, 1);
             assert_eq!((cpu.regs, cpu.flags, cpu.pc), (expected.regs, expected.flags, 4));
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "native-pair-ram"))]
+    #[test]
+    fn native_pair_ram_matches_generic_and_exercises_fallbacks() {
+        struct PairBus {
+            mem: Memory,
+            permit: bool,
+            hits: u32,
+            reads: u32,
+            writes: u32,
+            ticks: u64,
+        }
+        impl PairBus {
+            fn new() -> Self {
+                let mut mem = Memory::new();
+                mem.window = 128;
+                mem.quiet = true;
+                mem.flags.fill(0);
+                mem.due_on_mmio = true;
+                mem.mmio = 0x8765_4321;
+                for (i, b) in mem.data.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(37);
+                }
+                Self { mem, permit: false, hits: 0, reads: 0, writes: 0, ticks: 0 }
+            }
+        }
+        impl Bus for PairBus {
+            fn read8(&mut self, a: u32) -> u8 { self.mem.read8(a) }
+            fn read16(&mut self, a: u32) -> u16 { self.mem.read16(a) }
+            fn read32(&mut self, a: u32) -> u32 {
+                self.reads += 1;
+                self.mem.read32(a)
+            }
+            fn write8(&mut self, a: u32, v: u8) { self.mem.write8(a, v) }
+            fn write16(&mut self, a: u32, v: u16) { self.mem.write16(a, v) }
+            fn write32(&mut self, a: u32, v: u32) {
+                self.writes += 1;
+                if a >= MMIO {
+                    self.mem.mmio = v;
+                    self.mem.due = true;
+                    return;
+                }
+                if self.mem.flags[(a >> 2) as usize] != 0 {
+                    self.mem.version += 1;
+                }
+                self.mem.write32(a, v);
+            }
+            fn jit_mem(&mut self) -> Option<JitMem> { self.mem.jit_mem() }
+            fn code_writes(&self) -> Option<u64> { Some(self.mem.version) }
+            fn tick_room(&self) -> u64 { 1000 }
+            fn add_ticks(&mut self, n: u64) { self.ticks += n; }
+            fn next_tick_due(&self) -> bool { self.mem.due }
+            fn irq_pending(&self) -> bool { self.mem.irq }
+            fn jit_pair_ram(&mut self, a: u32, store: bool) -> Option<*mut u8> {
+                if !self.permit || a & 3 != 0 || a as u64 + 8 > self.mem.window as u64 {
+                    return None;
+                }
+                let o = a as usize;
+                if store && (self.mem.flags[o >> 2] != 0 || self.mem.flags[(o + 4) >> 2] != 0) {
+                    return None;
+                }
+                self.hits += 1;
+                Some(self.mem.data.as_mut_ptr().wrapping_add(o))
+            }
+        }
+
+        let pc = 0x0200_0000;
+        let mut compile_bus = PairBus::new();
+        let mem = compile_bus.jit_mem().unwrap();
+        let mut j = Jit::new(false).unwrap();
+        j.stops = true;
+        let mut id = 0;
+        for p in 0..8u8 {
+            for b in [Base::Reg(2*p), Base::Reg(2*p+1), Base::Reg(15), Base::Sp] {
+                for store in [false, true] {
+                    for off in [0u32, 4, u32::MAX - 3] {
+                        let fast = if store { Fast::StPair { p,b,off } } else { Fast::LdPair { p,b,off } };
+                        let block = [BOp { len: 4, ..op(fast) }, op(Fast::Nop)];
+                        for _ in 0..HOT {
+                            j.entry::<PairBus>(id, &block, &[], None, pc, &mem, true, false);
+                        }
+                        let code = j.entry::<PairBus>(id, &block, &[], None, pc, &mem, true, false).unwrap().code;
+                        id += 1;
+                        // Normal RAM, first/second code word, unaligned, boundary
+                        // crossing, MMIO, 32-bit wrap and a bus refusing fast access.
+                        for (a, watched, permit, due) in [
+                            (64u32, None, true, false),
+                            (68, None, true, true),
+                            (64, Some(64u32), true, false),
+                            (64, Some(68u32), true, false),
+                            (65, None, true, false),
+                            (124, None, true, false),
+                            (MMIO, None, true, false),
+                            (0xffff_fffc, None, true, false),
+                            (64, None, false, false),
+                        ] {
+                            let go = |native: bool| {
+                                let mut bus = PairBus::new();
+                                bus.permit = native && permit;
+                                bus.mem.due = due;
+                                bus.mem.irq = due;
+                                if let Some(w) = watched { bus.mem.flags[(w >> 2) as usize] = 1; }
+                                let mut cpu = Cpu::new(pc);
+                                cpu.regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x1020_3041));
+                                cpu.flags = 0x8000_000f;
+                                cpu.stop_pc = pc + 0x100;
+                                match b {
+                                    Base::Reg(r) => cpu.regs[r as usize] = a.wrapping_sub(off),
+                                    Base::Sp => cpu.sp = a.wrapping_sub(off),
+                                }
+                                let m = bus.jit_mem().unwrap();
+                                let (k, _, stopped) = unsafe { run(code, &mut cpu, &mut bus, &m, 2, 8, false) };
+                                let hit = native && permit && a & 3 == 0 && a as u64 + 8 <= 128
+                                    && !(store && watched.is_some());
+                                assert_eq!(bus.hits, u32::from(hit), "{fast:?}, address {a:08x}");
+                                assert_eq!(bus.reads, if !hit && !store { 2 } else { 0 });
+                                assert_eq!(bus.writes, if !hit && store { 2 } else { 0 });
+                                assert_eq!(cpu.stop_io, 1);
+                                (cpu.regs, cpu.sp, cpu.flags, cpu.pc, k, stopped, bus.ticks,
+                                    bus.mem.data, bus.mem.version, bus.mem.mmio, bus.mem.due)
+                            };
+                            assert_eq!(go(true), go(false), "{fast:?}, address {a:08x}");
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -1201,6 +1201,19 @@ impl Bus for Soc {
             xip_len: self.xip.len() as u32,
         })
     }
+    fn jit_pair_ram(&mut self, addr: u32, store: bool) -> Option<*mut u8> {
+        // Only aligned ordinary RAM, both words entirely inside the allocation.
+        // Never XIP (cache costs), MMIO, misaligned strict access, or watched
+        // code stores. Ram::write32 only counts writes to marked words.
+        let o = addr.wrapping_sub(RAM_BASE) as usize;
+        if addr & 3 != 0 || o as u64 + 8 > self.ram.len() as u64 {
+            return None;
+        }
+        if store && (self.ram.is_code(o as u32) || self.ram.is_code((o + 4) as u32)) {
+            return None;
+        }
+        Some(self.ram.as_mut_ptr().wrapping_add(o))
+    }
     fn code_writes(&self) -> Option<u64> {
         Some(self.ram.code_writes)
     }

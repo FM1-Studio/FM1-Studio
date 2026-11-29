@@ -17,3 +17,6 @@ special-pair-helpers = []
 
 # Experimental direct x64 immediate 64-bit pair shifts; preserve sync boundary.
 native-pair-shifts = []
+
+# Experimental direct aligned ordinary-RAM pair transfers, x64 only.
+native-pair-ram = []

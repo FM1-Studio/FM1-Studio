@@ -1105,6 +1105,52 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             // Same post-op exits as h_op (including glued/swapped pairs).
             bus_used = true;
         }
+        // R5F: a single native transfer only when the bus explicitly permits
+        // both words. Preserve the address before a load can overwrite its
+        // own base. Every rejected address uses the original complete helper.
+        #[cfg(feature = "native-pair-ram")]
+        Fast::LdPair { p, b, off } | Fast::StPair { p, b, off } if !profile => {
+            let store = matches!(fast, Fast::StPair { .. });
+            let lo = 2 * (p & 7);
+            let pair = m(CPU, off_reg(lo) as i32);
+            let slow = g.a.label();
+            let done = g.a.label();
+            match b {
+                Base::Reg(r) => g.ld_reg(RSI, r),
+                Base::Sp => g.ld_sp(RSI),
+            }
+            g.add_imm(RSI, off);
+            g.a.mov_rr64(RDI, CTX);
+            g.idx(RDX, idx);
+            g.a.mov_ri(RCX, store as u32);
+            g.call(super::h_native_pair_ram::<B> as *const () as u64);
+            g.a.test_rr64(RAX, RAX);
+            g.a.jcc(Cc::E, slow);
+            #[cfg(feature = "detail-profile")]
+            for r in [lo, lo + 1] {
+                if store { g.traffic.loads[r as usize] += 1; }
+                else { g.traffic.stores[r as usize] += 1; }
+            }
+            if store {
+                g.a.ld64(RDX, pair);
+                g.a.st64(m(RAX, 0), RDX);
+            } else {
+                g.a.ld64(RDX, m(RAX, 0));
+                g.a.st64(pair, RDX);
+            }
+            g.a.jmp(done);
+            g.a.bind(slow);
+            let p = g.kept.op(fast);
+            g.a.mov_rr64(RDI, CTX);
+            g.a.mov_ri64(RSI, p as u64);
+            g.idx(RDX, idx);
+            g.a.mov_ri(RCX, next_pc);
+            g.call(op_helper::<B>(&fast, profile));
+            // LdPair/StPair never jump. Keep the usual post-operation
+            // check_brk and swapped-pair/construct exits.
+            g.a.bind(done);
+            bus_used = true;
+        }
         // ---- everything else: the interpreter's executor for this one op
         other => {
             let p = g.kept.op(other);
