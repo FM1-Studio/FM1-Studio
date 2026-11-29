@@ -132,7 +132,7 @@ impl Report {
             return Err("A playback reserve requires window or audio-only mode".into());
         }
         let duration_ms = match std::env::var("FM1_LIVE_MS") {
-            Ok(v) => v.parse::<u64>().ok().filter(|n| (5000..=120000).contains(n)).ok_or("FM1_LIVE_MS must be 5000..120000")?,
+            Ok(v) => v.parse::<u64>().ok().filter(|n| (5000..=600000).contains(n)).ok_or("FM1_LIVE_MS must be 5000..600000")?,
             Err(_) => 60000,
         };
         Ok(Some(Self {

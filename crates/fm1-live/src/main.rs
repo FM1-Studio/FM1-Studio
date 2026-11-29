@@ -81,6 +81,8 @@ const LEAD_MS: f64 = 60.0;
 /// much at each underrun, up to AUDIO_TARGET_MAX_MS: a played note waits about that long.
 const AUDIO_TARGET_STEP_MS: f64 = 4.0;
 const AUDIO_TARGET_MAX_MS: f64 = 80.0;
+/// Explicit listening mode: tested 1.5 s playback reserve, not for realtime playing.
+const LISTEN_RESERVE_MS: u32 = 1500;
 /// --latency's default: low on Windows, where it was measured; elsewhere the earlier 50 ms
 /// (the JIT's warm-up can underrun at the start there).
 const AUDIO_TARGET_DEFAULT_MS: f64 = if cfg!(windows) { 12.0 } else { 50.0 };
@@ -167,6 +169,8 @@ struct Opts {
     flash_part: fm1_soc::FlashPart,
     /// --latency MS: the audio queued ahead of the device to start with (it grows on underruns)
     latency_ms: f64,
+    /// --listen: opt-in fixed playback reserve, shared audio only.
+    listen: bool,
     /// --buffer FRAMES: ask the audio device for this buffer size
     buffer: Option<u32>,
     /// --exclusive (Windows): the output in WASAPI exclusive mode
@@ -221,6 +225,9 @@ fn check_opts(o: &Opts) -> Result<(), String> {
     if o.record.is_some() && o.shot.is_none() {
         return Err("--record needs --shot (it records that run)".into());
     }
+    if o.listen && (o.exclusive || o.bench.is_some() || o.shot.is_some()) {
+        return Err("--listen requires live shared audio, not --exclusive, --bench or --shot".into());
+    }
     Ok(())
 }
 
@@ -228,12 +235,17 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
     let mut o = Opts { bin: "work/felucca_xip.bin".into(), entry: 0x0200_0120, mhz: 240, bench: None, shot: None,
                        record: None, lcd_only: false, name: "Felucca".into(), fwsc: None, syx: None, midi: "all".into(), midi_ch: 0,
                        flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false, theme: "default".into(),
-                       flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
+                       flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, listen: false, buffer: None, exclusive: false,
                        map: "auto".into(), midi_log: false };
     let mut i = 1;
     while i < a.len() {
         if a[i] == "--usb" {
             o.usb = true;
+            i += 1;
+            continue;
+        }
+        if a[i] == "--listen" {
+            o.listen = true;
             i += 1;
             continue;
         }
@@ -1629,6 +1641,9 @@ options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--fl
                                  audio queued ahead of the device to start with; it grows by itself
                                  on underruns and back down after 10 s without one, no lower
                                  than a level that underran
+         [--listen]              listening mode: 1500 ms fixed prefilled source queue (shared audio).
+                                 Overrides --latency; expect delayed notes and sound vs display.
+                                 On Windows/macOS, --listen alone opens the firmware picker.
          [--buffer FRAMES]       the audio device's buffer, if it takes one
          [--exclusive]           Windows: the output in WASAPI exclusive mode, the device's shortest
                                  period (lowest latency; other programs can't play on it meanwhile)
@@ -1708,7 +1723,7 @@ fn open_another() -> Option<Vec<String>> {
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn carried_over(args: &[String]) -> Vec<String> {
     const WITH_VALUE: [&str; 7] = ["--mhz", "--midi", "--midi-ch", "--latency", "--buffer", "--map", "--flash-chip"];
-    const FLAGS: [&str; 3] = ["--usb", "--exclusive", "--midi-log"];
+    const FLAGS: [&str; 4] = ["--usb", "--exclusive", "--midi-log", "--listen"];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1790,9 +1805,15 @@ fn main() {
     // started with nothing by a double-click: ask for a firmware package (from a terminal or a
     // script: the usage, as before)
     #[cfg(any(windows, target_os = "macos"))]
-    if std::env::args().len() == 1 && double_clicked() {
+    let listen_picker = std::env::args().len() == 2 && std::env::args().nth(1).as_deref() == Some("--listen");
+    #[cfg(any(windows, target_os = "macos"))]
+    if listen_picker || (std::env::args().len() == 1 && double_clicked()) {
         if let Some(path) = pick_firmware() {
-            let run = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--fwsc").arg(&path).status());
+            let run = std::env::current_exe().and_then(|exe| {
+                let mut cmd = std::process::Command::new(exe);
+                if listen_picker { cmd.arg("--listen"); }
+                cmd.arg("--fwsc").arg(&path).status()
+            });
             // a firmware that would not load: its error stays readable, not gone with the console
             let failed = match run {
                 Ok(st) if st.success() => None,
@@ -1847,7 +1868,17 @@ fn main() {
     });
     let live_diagnostic = live_report.is_some();
     let live_mode = live_report.as_ref().map_or(live_report::Mode::Window, |d| d.mode);
-    let reserve_ms = live_report.as_ref().map_or(0, |d| d.reserve_ms);
+    if o.listen {
+        if m.soc.board != fm1_soc::Board::Fm1 || live_mode == live_report::Mode::Uncapped
+            || std::env::var_os("FM1_LIVE_RESERVE_MS").is_some()
+        {
+            eprintln!("--listen requires FM-1 shared playback; do not combine with uncapped or FM1_LIVE_RESERVE_MS");
+            std::process::exit(2);
+        }
+        if let Some(d) = live_report.as_mut() { d.reserve_ms = LISTEN_RESERVE_MS; }
+        eprintln!("Listening mode: {LISTEN_RESERVE_MS} ms reserve; audio and note response are delayed.");
+    }
+    let reserve_ms = if o.listen { LISTEN_RESERVE_MS } else { live_report.as_ref().map_or(0, |d| d.reserve_ms) };
     if live_diagnostic { eprintln!("live diagnostics mode: {}, reserve: {reserve_ms} ms", live_mode.name()); }
     if live_diagnostic {
         if o.exclusive || o.flash.is_some() || o.usb || o.midi != "none" || m.soc.board != fm1_soc::Board::Fm1 {
@@ -1923,6 +1954,10 @@ fn main() {
     let recorder: Arc<Mutex<Option<wav::Wav>>> = Arc::new(Mutex::new(None));
 
     let audio_ok = _stream.is_some() || exclusive_on;
+    if o.listen && !audio_ok {
+        eprintln!("Listening mode: shared audio device unavailable.");
+        std::process::exit(1);
+    }
     let emu = {
         let (ring, lcd, leds, pads, status, quit) = (ring.clone(), lcd.clone(), leds.clone(), pads.clone(), status.clone(), quit.clone());
         let flash = o.flash.clone();
@@ -2385,10 +2420,10 @@ fn main() {
         }
         if let Some(d) = &ring.diag { d.gui_frames.fetch_add(1, Ordering::Relaxed); }
         if last_title.elapsed() >= Duration::from_millis(500) {
-            let mut extra = String::new();
+            let mut extra = if o.listen { " | Listening (1500 ms)".to_owned() } else { String::new() };
             if control.on {
                 let mp = control.mapper.lock().unwrap();
-                extra = format!(" | {} · keys: {}", mp.profile().name, mp.keys_mode().name());
+                extra += &format!(" | {} · keys: {}", mp.profile().name, mp.keys_mode().name());
             }
             if note_at.elapsed() < Duration::from_secs(6) && !note.is_empty() {
                 extra += &format!(" | {note}");
@@ -2671,6 +2706,22 @@ mod tests {
         let mut t = AudioTarget::new(200.0, t0);
         t.update(true, t0 + Duration::from_secs(1));
         assert_eq!(t.ms, 200.0);
+    }
+
+    #[test]
+    fn listen_is_opt_in_and_kept_by_f4() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let normal = super::parse_args(args(&["fm1-live", "--fwsc", "a.fwsc"])).unwrap();
+        assert!(!normal.listen);
+        let listening = super::parse_args(args(&["fm1-live", "--listen", "--fwsc", "a.fwsc"])).unwrap();
+        assert!(listening.listen);
+        assert!(super::check_opts(&listening).is_ok());
+        for tail in [&["--exclusive"][..], &["--bench", "12000"][..], &["--shot", "1000"][..]] {
+            let mut a = args(&["fm1-live", "--listen"]);
+            a.extend(args(tail));
+            assert!(super::check_opts(&super::parse_args(a).unwrap()).is_err());
+        }
+        assert_eq!(super::carried_over(&args(&["--fwsc", "a.fwsc", "--listen", "--flash", "a.bin"])), ["--listen"]);
     }
 
     #[test]
