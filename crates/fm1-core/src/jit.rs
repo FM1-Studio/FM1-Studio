@@ -2909,6 +2909,68 @@ mod tests {
         }
     }
 
+    // Actual generated cache-on versus cache-off blocks. The explicit
+    // helper-profiling JIT is cache-off; Cpu.profile remains false. Exercise
+    // RAM/XIP, flagged stores, helper calls with live dirty registers, MMIO
+    // early exits, aliases, a generic-op barrier and a terminating branch.
+    #[cfg(all(target_arch = "x86_64", feature = "x64-register-cache"))]
+    #[test]
+    fn register_cache_matches_uncached_slow_paths_and_exits() {
+        use crate::Op;
+        let pc = 0x0200_0000;
+        let block = [
+            op(Fast::MovI { d: 0, v: 17 }),
+            op(Fast::Alu2I { d: 0, v: 5, op: Op::Add }),
+            op(Fast::Mov { d: 1, s: 0 }),
+            op(Fast::Alu2I { d: 1, v: 3, op: Op::Mul }),
+            op(Fast::StW { s: 0, b: 8, off: 0 }),
+            op(Fast::LdW { d: 0, b: 8, off: 0 }),
+            op(Fast::Alu2 { d: 1, b: 0, op: Op::Add }),
+            op(Fast::LdPostR { d: 2, b: 8, i: 11, w: 4, signed: false }),
+            op(Fast::StPre { s: 8, b: 8, i: 16, w: 4, inc: 4 }),
+            op(Fast::Ld { d: 3, b: Base::Reg(9), off: 0, w: 4, signed: false }),
+            op(Fast::Alu3 { d: 1, a: 1, b: 3, op: Op::Xor }),
+            op(Fast::Un { d: 0, s: 1, k: 0 }),
+            op(Fast::Alu2 { d: 0, b: 1, op: Op::Add }),
+            op(Fast::Mov { d: 4, s: 0 }),
+            op(Fast::Alu2I { d: 4, v: 7, op: Op::Add }),
+            op(Fast::Goto { target: pc + 0x100 }),
+        ];
+        for paths in [Paths::Inline, Paths::Flagged, Paths::Xip, Paths::Bus] {
+            for mmio in [false, true] {
+                for stops in [false, true] {
+                    let go = |profile: bool| {
+                        let mut bus = Memory::new();
+                        bus.paths(paths);
+                        bus.quiet = !matches!(paths, Paths::Flagged);
+                        bus.due_on_mmio = true;
+                        bus.mmio = 0x7654_3210;
+                        for (i, b) in bus.data.iter_mut().enumerate() {
+                            *b = (i as u8).wrapping_mul(37);
+                        }
+                        let mem = bus.jit_mem().unwrap();
+                        let mut jit = Jit::new(profile).unwrap();
+                        jit.stops = stops;
+                        let code = hot(&mut jit, 0, pc, &block, &mem);
+                        let mut cpu = Cpu::new(pc);
+                        cpu.regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x1020_3041));
+                        cpu.regs[8] = 64;
+                        cpu.regs[9] = if mmio { MMIO } else { 128 };
+                        cpu.regs[11] = 4;
+                        cpu.flags = 0x8000_000f;
+                        cpu.stop_pc = if stops { pc + 0x200 } else { 0 };
+                        let (k, _, stopped) = unsafe { run(code, &mut cpu, &mut bus, &mem, 2, 32, false) };
+                        let expected = if matches!(paths, Paths::Flagged) { 5 } else if mmio { 10 } else { 16 };
+                        assert_eq!(k, expected, "{paths:?} mmio={mmio}");
+                        ((cpu.regs, cpu.flags, cpu.pc, cpu.stop_io, cpu.stop_rest, cpu.sp),
+                         (k, stopped, bus.data, bus.version, bus.due, bus.irq))
+                    };
+                    assert_eq!(go(false), go(true), "{paths:?} mmio={mmio} stops={stops}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_runners_stretch_leaves_where_a_call_would_end() {
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();

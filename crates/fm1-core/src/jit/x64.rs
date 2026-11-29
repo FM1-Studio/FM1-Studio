@@ -35,7 +35,152 @@ const KEEP2: i32 = 16;
 const STOPI: i32 = 24;
 const FRAME: u8 = 40;
 
+// R6A: static per-span mapping into four volatile host GPRs. The allowlist
+// below is deliberately restricted to emitters that do not touch these
+// registers except on explicitly instrumented slow helper paths.
+#[cfg(feature = "x64-register-cache")]
+const CACHE_HOSTS: [Reg; 4] = [R8, R9, RDI, R10];
+
+#[cfg(feature = "x64-register-cache")]
+#[derive(Clone, Copy, Default)]
+struct CacheUse {
+    accesses: u16,
+    first_read: bool,
+    written: bool,
+}
+#[cfg(feature = "x64-register-cache")]
+impl CacheUse {
+    fn touch(&mut self, write: bool) {
+        if self.accesses == 0 { self.first_read = !write; }
+        self.accesses += 1;
+        self.written |= write;
+    }
+    fn score(self) -> u16 {
+        self.accesses - u16::from(self.first_read) - u16::from(self.written)
+    }
+}
+#[cfg(feature = "x64-register-cache")]
+#[derive(Clone, Copy)]
+struct CacheSlot {
+    guest: u8,
+    valid: bool,
+    dirty: bool,
+}
+
+// Count the actual ld_reg/st_reg accesses in emission order, including
+// alias-sensitive pre/post updates. Return false for any non-allowlisted
+// op; it is a full cache barrier. No cache through a branch, swapped pair,
+// predication, arbitrary helper, or a probe copy.
+#[cfg(feature = "x64-register-cache")]
+fn cache_accesses(f: Fast, uses: &mut [CacheUse; 16]) -> bool {
+    let mut touch = |r: u8, write: bool| uses[(r & 15) as usize].touch(write);
+    match f {
+        Fast::Nop | Fast::SpAdd { .. } => {}
+        Fast::MovI { d, .. } | Fast::RFromSp { d, .. } => touch(d, true),
+        Fast::Mov { d, s } | Fast::AddRI { d, s, .. }
+        | Fast::ShlI { d, s, .. } | Fast::SarI { d, s, .. }
+        | Fast::Ext { d, s, .. } | Fast::BitExt { d, s, .. } => {
+            touch(s, false); touch(d, true);
+        }
+        Fast::Alu3 { d, a, b, .. } | Fast::MinMax { d, a, b, .. } => {
+            touch(a, false); touch(b, false); touch(d, true);
+        }
+        Fast::Alu3I { d, a, .. } => { touch(a, false); touch(d, true); }
+        Fast::Alu2 { d, b, .. } => { touch(d, false); touch(b, false); touch(d, true); }
+        Fast::Alu2I { d, .. } => { touch(d, false); touch(d, true); }
+        Fast::A4 { d, s, rk, rv, .. } => {
+            if rk != 1 { touch(rv as u8, false); }
+            touch(s, false); touch(d, true);
+        }
+        Fast::FOp { d, a, b, op } if matches!(op, 0..=3 | 0x1f | 0x5f | 0x8f | 0x9f) => {
+            touch(a, false);
+            if op <= 3 { touch(b, false); }
+            touch(d, true);
+        }
+        Fast::Mov2 { dh, dl, sh, sl } => {
+            touch(sh, false); touch(sl, false); touch(dh, true); touch(dl, true);
+        }
+        Fast::Mov2I { dh, dl, .. } => { touch(dl, true); touch(dh, true); }
+        Fast::BitIns { d, s, .. } => { touch(s, false); touch(d, false); touch(d, true); }
+        Fast::Ld { d, b, .. } => {
+            if let Base::Reg(r) = b { touch(r, false); }
+            touch(d, true);
+        }
+        Fast::St { s, b, .. } => {
+            if let Base::Reg(r) = b { touch(r, false); }
+            touch(s, false);
+        }
+        Fast::LdW { d, b, .. } | Fast::LdBu { d, b, .. } => {
+            touch(b, false); touch(d, true);
+        }
+        Fast::LdWSp { d, .. } => touch(d, true),
+        Fast::StW { s, b, .. } => { touch(b, false); touch(s, false); }
+        Fast::StWSp { s, .. } => touch(s, false),
+        Fast::LdIdx { d, b, i, .. } => { touch(b, false); touch(i, false); touch(d, true); }
+        Fast::StIdx { s, b, i, .. } => { touch(b, false); touch(i, false); touch(s, false); }
+        Fast::LdPost { d, b, .. } => {
+            touch(b, false); touch(d, true); touch(b, false); touch(b, true);
+        }
+        Fast::StPost { s, b, .. } => {
+            touch(b, false); touch(s, false); touch(b, false); touch(b, true);
+        }
+        Fast::LdPre { d, b, i, .. } => {
+            touch(b, false); if i < 16 { touch(i, false); }
+            touch(b, true); touch(d, true);
+        }
+        Fast::StPre { s, b, i, .. } => {
+            touch(b, false); if i < 16 { touch(i, false); }
+            touch(b, true); touch(s, false);
+        }
+        Fast::LdPostR { d, b, i, .. } => {
+            touch(i, false); touch(b, false); touch(d, true); touch(b, false); touch(b, true);
+        }
+        Fast::StPostR { s, b, i, .. } => {
+            touch(b, false); touch(s, false); touch(b, false); touch(i, false); touch(b, true);
+        }
+        _ => return false,
+    }
+    true
+}
+#[cfg(feature = "x64-register-cache")]
+fn cache_plan(uses: [CacheUse; 16]) -> [Option<CacheSlot>; 4] {
+    let mut regs: [usize; 16] = std::array::from_fn(|i| i);
+    // Favor predicted eliminated memory accesses, writes, then low register
+    // number. No allocation, no run-time profiling, deterministic ties.
+    regs.sort_unstable_by_key(|&r| std::cmp::Reverse((uses[r].score(), uses[r].written, 15-r)));
+    std::array::from_fn(|i| {
+        let r = regs[i];
+        (uses[r].score() > 0).then_some(CacheSlot { guest: r as u8, valid: false, dirty: false })
+    })
+}
+
+#[cfg(all(test, feature = "x64-register-cache"))]
+#[test]
+fn cache_plan_selects_reused_registers_and_rejects_helpers() {
+    let mut uses = [CacheUse::default(); 16];
+    for f in [
+        Fast::MovI { d: 3, v: 42 },
+        Fast::Alu2I { d: 3, v: 1, op: Op::Add },
+        Fast::StW { s: 3, b: 8, off: 0 },
+        Fast::LdW { d: 3, b: 8, off: 4 },
+        Fast::Mov { d: 7, s: 3 },
+    ] {
+        assert!(cache_accesses(f, &mut uses));
+    }
+    assert_eq!(uses[3].score(), 5);
+    assert_eq!(uses[8].score(), 1);
+    let p = cache_plan(uses);
+    assert_eq!(p[0].unwrap().guest, 3);
+    assert_eq!(p[1].unwrap().guest, 8);
+    assert!(p[2].is_none());
+    assert!(!cache_accesses(Fast::Raw { route: 21, raw: 0xe1d0 }, &mut uses));
+    assert!(!cache_accesses(Fast::LdPair { p: 0, b: Base::Reg(8), off: 0 }, &mut uses));
+    assert!(!cache_accesses(Fast::Goto { target: 32 }, &mut uses));
+}
+
 struct Gen<'a> {
+    #[cfg(feature = "x64-register-cache")]
+    cache: [Option<CacheSlot>; 4],
     a: Asm,
     mem: &'a JitMem,
     exit: Label,
@@ -70,17 +215,84 @@ fn icond(c: Cond) -> Cc {
 }
 
 impl Gen<'_> {
+    // Emit physical memory accesses (including slow-path repair), rather
+    // than counting the guest-level accesses satisfied from host registers.
+    #[cfg(feature = "x64-register-cache")]
+    fn cache_index(&self, r: u8) -> Option<usize> {
+        self.cache.iter().position(|s| s.is_some_and(|s| s.guest == r & 15))
+    }
+    #[cfg(feature = "x64-register-cache")]
+    fn cache_writeback(&mut self) {
+        // Do not change the compile-time mapping or dirty bits: this may be
+        // emitted into only one side of a conditional slow path or early exit.
+        for (i, slot) in self.cache.into_iter().enumerate() {
+            if let Some(s) = slot.filter(|s| s.dirty) {
+                debug_assert!(s.valid);
+                self.a.st(m(CPU, off_reg(s.guest) as i32), CACHE_HOSTS[i]);
+                #[cfg(feature = "detail-profile")]
+                { self.traffic.stores[s.guest as usize] += 1; }
+            }
+        }
+    }
+    #[cfg(feature = "x64-register-cache")]
+    fn cache_reload(&mut self) {
+        // After a slow call, only live cached registers must be restored.
+        // Leave RAX (the helper's return value) and all original scratch alone.
+        for (i, slot) in self.cache.into_iter().enumerate() {
+            if let Some(s) = slot.filter(|s| s.valid) {
+                self.a.ld(CACHE_HOSTS[i], m(CPU, off_reg(s.guest) as i32));
+                #[cfg(feature = "detail-profile")]
+                { self.traffic.loads[s.guest as usize] += 1; }
+            }
+        }
+    }
+    #[cfg(feature = "x64-register-cache")]
+    fn cache_finish(&mut self) {
+        self.cache_writeback();
+        self.cache = [None; 4];
+    }
     fn ld_reg(&mut self, d: Reg, r: u8) {
+        #[cfg(feature = "x64-register-cache")]
+        if let Some(i) = self.cache_index(r) {
+            let slot = self.cache[i].as_mut().unwrap();
+            let host = CACHE_HOSTS[i];
+            debug_assert!(!CACHE_HOSTS.contains(&d));
+            if !slot.valid {
+                self.a.ld(host, m(CPU, off_reg(r) as i32));
+                slot.valid = true;
+                #[cfg(feature = "detail-profile")]
+                { self.traffic.loads[(r & 15) as usize] += 1; }
+            }
+            self.a.mov_rr(d, host);
+            return;
+        }
         #[cfg(feature = "detail-profile")]
         { self.traffic.loads[(r & 15) as usize] += 1; }
         self.a.ld(d, m(CPU, off_reg(r) as i32));
     }
     fn st_reg(&mut self, s: Reg, r: u8) {
+        #[cfg(feature = "x64-register-cache")]
+        if let Some(i) = self.cache_index(r) {
+            debug_assert!(!CACHE_HOSTS.contains(&s));
+            let slot = self.cache[i].as_mut().unwrap();
+            self.a.mov_rr(CACHE_HOSTS[i], s);
+            slot.valid = true;
+            slot.dirty = true;
+            return;
+        }
         #[cfg(feature = "detail-profile")]
         { self.traffic.stores[(r & 15) as usize] += 1; }
         self.a.st(m(CPU, off_reg(r) as i32), s);
     }
     fn st_reg_imm(&mut self, r: u8, v: u32) {
+        #[cfg(feature = "x64-register-cache")]
+        if let Some(i) = self.cache_index(r) {
+            let slot = self.cache[i].as_mut().unwrap();
+            self.a.mov_ri(CACHE_HOSTS[i], v);
+            slot.valid = true;
+            slot.dirty = true;
+            return;
+        }
         #[cfg(feature = "detail-profile")]
         {
             self.traffic.stores[(r & 15) as usize] += 1;
@@ -246,11 +458,15 @@ impl Gen<'_> {
             self.a.jmp(done);
         }
         self.a.bind(slow);
+        #[cfg(feature = "x64-register-cache")]
+        self.cache_writeback();
         self.a.mov_rr(RSI, RAX);
         self.a.mov_rr64(RDI, CTX);
         self.idx(RDX, idx);
         self.a.mov_ri(RCX, w as u32);
         self.call(self.h_read);
+        #[cfg(feature = "x64-register-cache")]
+        self.cache_reload();
         match (w, signed) {
             (2, true) => self.a.movsx16(RAX, RAX),
             (1, true) => self.a.movsx8(RAX, RAX),
@@ -285,12 +501,16 @@ impl Gen<'_> {
         }
         self.a.jmp(done);
         self.a.bind(slow);
+        #[cfg(feature = "x64-register-cache")]
+        self.cache_writeback();
         self.a.mov_rr(RDX, RCX);
         self.a.mov_rr(RSI, RAX);
         self.a.mov_rr64(RDI, CTX);
         self.idx(RCX, idx);
         self.a.mov_ri(R8, w as u32);
         self.call(self.h_write);
+        #[cfg(feature = "x64-register-cache")]
+        self.cache_reload();
         self.a.bind(done);
     }
 
@@ -375,6 +595,8 @@ impl Gen<'_> {
         let go = self.a.label();
         self.a.cmp_m_i8(m(CTX, OFF_BRK as i32), 0);
         self.a.jcc(Cc::E, go);
+        #[cfg(feature = "x64-register-cache")]
+        self.cache_writeback();
         if hold {
             self.a.st_imm(m(CPU, off_hold() as i32), 1);
         }
@@ -1137,7 +1359,28 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
     let mut pc = pc0;
     // instructions so far (a swapped pair is two)
     let mut ins = 0u32;
-    for op in ops {
+    #[cfg(feature = "x64-register-cache")]
+    let mut cache_end = 0usize;
+    for (_at, op) in ops.iter().enumerate() {
+        #[cfg(feature = "x64-register-cache")]
+        if !profile && !probe && _at >= cache_end {
+            g.cache_finish();
+            let mut uses = [CacheUse::default(); 16];
+            let mut end = _at;
+            while end < ops.len() {
+                let b = &ops[end];
+                if b.careful || b.glue || b.pair_head || !cache_accesses(b.fast, &mut uses) {
+                    break;
+                }
+                end += 1;
+            }
+            if end > _at {
+                g.cache = cache_plan(uses);
+                cache_end = end;
+            } else {
+                cache_end = _at + 1;
+            }
+        }
         if probe && ins > 0 {
             g.probe_point(pc, ins);
         }
@@ -1193,6 +1436,8 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             break; // (the block's last op)
         }
     }
+    #[cfg(feature = "x64-register-cache")]
+    g.cache_finish();
     // fell off the end of the prefix
     if !ops.last().is_some_and(|o| o.fast.may_jump()) {
         g.chain(pc, ins);
@@ -1205,6 +1450,8 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
     let mut a = Asm::new();
     let exit = a.label();
     let mut g = Gen {
+        #[cfg(feature = "x64-register-cache")]
+        cache: [None; 4],
         a,
         mem,
         exit,

@@ -17,3 +17,6 @@ special-pair-helpers = []
 
 # Experimental direct x64 immediate 64-bit pair shifts; preserve sync boundary.
 native-pair-shifts = []
+
+# Experimental local x64 guest-register writeback cache.
+x64-register-cache = []
