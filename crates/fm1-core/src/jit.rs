@@ -2749,6 +2749,49 @@ mod tests {
         assert_eq!(go(to, 32, 1, 100, 0), (2, 36, 42));
         cpu.stop_pc = 0; cpu.stop_io = 0;
     }
+    // Exercise both the chained block's entry comparison and its inside-stop probe copy.
+    // Every guest word, including the upper dword of each qword, must independently
+    // prevent an idle exit when it differs. SP is compared separately.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_probe_comparisons_cover_every_guest_word() {
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        let mut cpu = Cpu::new(0);
+        let mut j = Jit::new(false).unwrap();
+        j.stops = true;
+        let from = hot(&mut j, 0, 0, &[op(Fast::Goto { target: 32 })], &mem);
+        hot(&mut j, 1, 32, &[
+            op(Fast::Nop), op(Fast::Nop), op(Fast::Goto { target: 64 })
+        ], &mem);
+        let (_, slot, _) = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) };
+        unsafe { link(slot, j.body(1).unwrap()); }
+        for stop in [32, 34] {
+            for mismatch in 0..=17 {
+                cpu.pc = 0;
+                cpu.regs = std::array::from_fn(|r| 0x8000_0000u32.wrapping_add((r as u32).wrapping_mul(0x102_0305)));
+                cpu.sp = 0xfedc_ba98;
+                let regs = cpu.regs;
+                let sp = cpu.sp;
+                cpu.probe[..16].copy_from_slice(&cpu.regs);
+                cpu.probe[16] = cpu.sp;
+                cpu.stop_pc = stop;
+                cpu.stop_io = 0;
+                cpu.stop_rest = 0;
+                if mismatch < 17 { cpu.probe[mismatch] ^= 0x8000_0001; }
+                let k = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) }.0;
+                let expected = if mismatch == 17 {
+                    (if stop == 32 { 1 } else { 2 }, stop)
+                } else {
+                    (4, 64)
+                };
+                assert_eq!((k, cpu.pc), expected, "stop {stop}, mismatch {mismatch}");
+                assert_eq!(cpu.regs, regs);
+                assert_eq!(cpu.sp, sp);
+            }
+        }
+        cpu.stop_pc = 0;
+    }
     #[test]
     fn a_block_cut_at_32_ops_has_no_probe_copy() {
         // 32 plain ops from 32 (the most a block holds, not ended by a jump): the runner's

@@ -401,22 +401,29 @@ impl Gen<'_> {
             self.a.st_imm(m(CPU, off_stop_rest() as i32), rest);
         }
     }
+    /// Compare the full guest GPR snapshot as eight adjacent u32 pairs, then SP.
+    /// Both arrays are contiguous u32 elements; unaligned qword loads are valid on x86-64.
+    /// No access crosses either array, and only equality matters (not signedness or ordering).
+    /// R10 and host flags are scratch, as in the original scalar comparisons.
+    fn probe_mismatch(&mut self, on: Label) {
+        for r in (0..16u8).step_by(2) {
+            #[cfg(feature = "detail-profile")]
+            { self.traffic.probe_loads += 1; }
+            self.a.ld64(R10, m(CPU, off_reg(r) as i32));
+            self.a.cmp_rm64(R10, m(CPU, off_probe(r as u32) as i32));
+            self.a.jcc(Cc::Ne, on);
+        }
+        self.a.ld(R10, m(CPU, off_sp() as i32));
+        self.a.cmp_rm(R10, m(CPU, off_probe(16) as i32));
+        self.a.jcc(Cc::Ne, on);
+    }
     /// A probe copy, before its instruction `ins` at pc: at the stop (`STOPI`), the runner's
     /// checks between its calls, as the AArch64 code makes them.
     fn probe_point(&mut self, pc: u32, ins: u32) {
         let (skip, on, out) = (self.a.label(), self.a.label(), self.a.label());
         self.a.cmp_m_i8(m(RSP, STOPI), ins as i8);
         self.a.jcc(Cc::Ne, skip);
-        for r in 0..16u8 {
-            #[cfg(feature = "detail-profile")]
-            { self.traffic.probe_loads += 1; }
-            self.a.ld(R10, m(CPU, off_reg(r) as i32));
-            self.a.cmp_rm(R10, m(CPU, off_probe(r as u32) as i32));
-            self.a.jcc(Cc::Ne, on);
-        }
-        self.a.ld(R10, m(CPU, off_sp() as i32));
-        self.a.cmp_rm(R10, m(CPU, off_probe(16) as i32));
-        self.a.jcc(Cc::Ne, on);
+        self.probe_mismatch(on);
         self.a.jmp(out);
         self.a.bind(on);
         self.a.cmp_m_i8(m(CPU, off_stop_io() as i32), 0);
@@ -1187,16 +1194,7 @@ pub(super) fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], th
             // the AArch64 code): the registers and sp as when the probe began leave, else on
             g.a.alu_ri(Alu::Cmp, R11, pc0);
             g.a.jcc(Cc::Ne, inside);
-            for r in 0..16u8 {
-                #[cfg(feature = "detail-profile")]
-                { g.traffic.probe_loads += 1; }
-                g.a.ld(R10, m(CPU, off_reg(r) as i32));
-                g.a.cmp_rm(R10, m(CPU, off_probe(r as u32) as i32));
-                g.a.jcc(Cc::Ne, on);
-            }
-            g.a.ld(R10, m(CPU, off_sp() as i32));
-            g.a.cmp_rm(R10, m(CPU, off_probe(16) as i32));
-            g.a.jcc(Cc::Ne, on);
+            g.probe_mismatch(on);
             g.a.jmp(stop);
             // the stop pc inside the block, past its start: leave before it, or run the probe
             // copy where it serves the block, past the runner's checks here
