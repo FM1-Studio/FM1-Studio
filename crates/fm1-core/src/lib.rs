@@ -1656,6 +1656,40 @@ impl Cpu {
         res
     }
 
+    /// Fast execution of the already decoded raw special-register move family.
+    /// This deliberately remains a single *slow-path* instruction: no new Fast
+    /// micro-op, block, pair or IRQ boundary. Only bypass the syntax parser.
+    #[inline]
+    fn exec_sreg_move(&mut self, raw: u64) -> bool {
+        if !matches!(raw & 0xffff, 0xe064 | 0xf064) {
+            return false;
+        }
+        let write = match (raw >> 16) & 0xff {
+            0x00 => false,
+            0x80 => true,
+            _ => return false,
+        };
+        let name = match (raw >> 24) & 0xf {
+            0 => "reti",
+            1 => "rete",
+            3 => "rets",
+            5 => "psr",
+            6 if !write => "cnum",
+            0xb => "icfg",
+            0xc => "usp",
+            0xd => "ssp",
+            0xe => "sp",
+            _ => return false,
+        };
+        let r = ((raw >> 28) & 15) as usize;
+        if write {
+            self.set_sreg_named(name, self.regs[r]);
+        } else {
+            self.regs[r] = sreg_get_named(self, name);
+        }
+        true
+    }
+
     fn set_sreg_named(&mut self, n: &str, v: u32) {
         match n {
             "rets" => self.rets = v & RETS_MASK,
@@ -3492,6 +3526,7 @@ impl Cpu {
                 }
                 self.regs[d as usize] = fpu_d(op, self.regs[d as usize], x, y);
             }
+            ROUTE_SYNTAX if name == "sreg_mov_craw" && self.exec_sreg_move(insn.raw) => {}
             ROUTE_SYNTAX => match self.exec_syntax(bus, insn, next_pc) {
                 Ok(Some(j)) => jumped = j,
                 Ok(None) | Err(CoreError::MissingSlot { .. }) => {
@@ -5481,6 +5516,77 @@ mod tests {
         cpu.regs[14] = 0x708;
         cpu.step(&mut ram).unwrap();
         assert_eq!(cpu.regs[14], 0x400, "pre-increment by -776");
+    }
+
+    /// Compare the new raw dispatcher directly with the unchanged syntax executor.
+    /// Exercise every valid special-register selector, all 16 general registers,
+    /// both encodings and both directions, including masking and global IRQ state.
+    #[test]
+    fn direct_sreg_moves_match_syntax_executor() {
+        let mut bus = FlatRam::new(vec![0u8; 256]);
+        for family in [0xe064u64, 0xf064] {
+            for write in [false, true] {
+                for s in [0u64, 1, 3, 5, 6, 0xb, 0xc, 0xd, 0xe] {
+                    if write && s == 6 { continue; }
+                    for r in 0..16u64 {
+                        let raw = family | (if write { 0x80 } else { 0 }) << 16 | s << 24 | r << 28;
+                        let insn = decode_any(raw, 0).unwrap();
+                        assert_eq!(insn.entry.name, "sreg_mov_craw");
+                        for value in [0u32, 0x1234_5679, u32::MAX, 0x200] {
+                            let mut a = Cpu::new(0);
+                            a.regs = [0x7654_3210; 16];
+                            a.regs[r as usize] = value;
+                            a.rets = 0x0200_1234;
+                            a.sp = 0x1f80;
+                            a.usp = 0x2080;
+                            a.ssp = 0x3080;
+                            a.flags = 9;
+                            a.ie = value & 1 != 0;
+                            a.sreg_store = [0x300, 0x0201_2345, 7, 0x0201_6789, 0, 0xa5a5_0000, 0];
+                            a.core_id = 1;
+                            let mut b = Cpu::new(0);
+                            b.set_plain_state(&a.plain_state().unwrap());
+                            b.core_id = a.core_id;
+                            b.cur_syntax = canon_syntax(insn.entry);
+                            assert!(a.exec_sreg_move(raw));
+                            assert!(matches!(b.exec_syntax(&mut bus, &insn, 4), Ok(Some(None))));
+                            assert_eq!(a.plain_state(), b.plain_state(), "raw {raw:#010x}, input {value:#010x}");
+                        }
+                    }
+                }
+            }
+        }
+        // Unsupported encodings must leave state untouched and fall back.
+        let mut cpu = Cpu::new(0);
+        let before = cpu.plain_state();
+        for raw in [0xe065, 0x0001_e064, 0x0280_e064, 0x0680_e064, 0x0f00_f064] {
+            assert!(!cpu.exec_sreg_move(raw));
+            assert_eq!(cpu.plain_state(), before);
+        }
+    }
+
+    #[test]
+    fn direct_sreg_pair_keeps_head_result_even_if_unchanged() {
+        // r5 = rets # ; r5 = [r3+8]. The head wins, including when it
+        // writes the old r5 value back (the original head_dest rule).
+        for old in [0x1234u32, 0x4568] {
+            let mut mem = vec![0u8; 256];
+            mem[..6].copy_from_slice(&[0x64, 0xf0, 0x00, 0x53, 0x35, 0x62]);
+            mem[0x48..0x4c].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            let mut bus = FlatRam::new(mem);
+            let mut cpu = Cpu::new(0);
+            cpu.rets = 0x1234;
+            cpu.regs[3] = 0x40;
+            cpu.regs[5] = old;
+            cpu.step(&mut bus).unwrap();
+            assert_eq!(cpu.regs[5], old);
+            assert!(cpu.pair_pending.is_some());
+            cpu.step(&mut bus).unwrap();
+            assert_eq!(cpu.regs[5], 0x1234);
+            assert_eq!(cpu.pc, 6);
+            assert!(cpu.pair_pending.is_none());
+            assert_eq!(cpu.insn_count, 2);
+        }
     }
 
     #[test]

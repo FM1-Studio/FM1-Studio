@@ -1,0 +1,67 @@
+name: FM1 Studio P3 Special Register A-B
+on:
+  push:
+    branches: ['research/performance-p3']
+    paths:
+      - '.github/workflows/fm1-studio-p3.yml'
+      - 'tools/Run-FM1-P3-AB.*'
+      - 'tools/fm1-studio-diagnostic.ps1'
+      - 'crates/fm1-core/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # pinned fm1-sid test fixture, required by fm1-soc tests
+      - uses: actions/checkout@v4
+        with:
+          ref: acdd79554f920583c9cc40c5f57b861907cc091a
+          path: baseline
+      - name: Build P2 reference
+        working-directory: baseline
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test P3 candidate
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'fm1-sid/web/sidplayer.fwsc' -PathType Leaf)) { throw 'Required pinned SID test fixture missing: check submodule checkout' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and stage P3
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p fm1-live
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item baseline/target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/fm1-live-baseline.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/fm1-live.exe stage/
+          Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-P3-AB.ps1, tools/Run-FM1-P3-AB.bat, docs/fm1-studio-p3.md, LICENSE stage/
+          Add-Content stage/BUILD.txt "P2 reference acdd79554f920583c9cc40c5f57b861907cc091a; P3 candidate $env:GITHUB_SHA"
+      - name: Windows PowerShell 5.1 A-B exactness gate
+        shell: powershell
+        run: |
+          & ./stage/Run-FM1-P3-AB.ps1 -Output "$env:RUNNER_TEMP\fm1-p2-smoke" -FirmwareDir "$env:RUNNER_TEMP\fm1-diagnostic-firmware" -Rounds 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload A-B logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-P3-CI-Results
+          path: ${{ runner.temp }}/fm1-p2-smoke/
+          if-no-files-found: warn
+      - name: Upload portable A-B package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM1-Studio-0.2.0-P3-Sreg-AB-Windows-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30
