@@ -19,17 +19,26 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Build matched generic PGO A-B releases
+        with:
+          submodules: true # pinned fm1-sid firmware fixture, required by SoC tests
+      - name: Verify pinned SID test fixture
         shell: pwsh
         run: |
-          & ./tools/Build-FM1-R5F-PGO.ps1 -Work "$env:RUNNER_TEMP\fm1-r5f"
-      - name: Test R5E control and R5F pair RAM; stage portable tools
+          if (-not (Test-Path -LiteralPath 'fm1-sid/web/sidplayer.fwsc' -PathType Leaf)) { throw 'Required SID firmware fixture is missing' }
+      - name: Test R5E control and R5F pair RAM
         shell: pwsh
         run: |
           cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc -p fm1-live --features fm1-live/native-pair-shifts,fm1-live/detail-profile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked --target x86_64-pc-windows-msvc -p fm1-core -p fm1-soc -p fm1-live --features fm1-live/native-pair-shifts,fm1-live/native-pair-ram,fm1-live/detail-profile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build matched generic PGO A-B releases
+        shell: pwsh
+        run: |
+          & ./tools/Build-FM1-R5F-PGO.ps1 -Work "$env:RUNNER_TEMP\fm1-r5f"
+      - name: Stage portable tools
+        shell: pwsh
+        run: |
           Copy-Item tools/fm1-studio-diagnostic.ps1, tools/Run-FM1-R5A-Headless.ps1, tools/Run-FM1-R5F-Burst.ps1, tools/Run-FM1-R5F-Burst.bat, docs/fm1-studio-r5f.md, LICENSE stage/
       - name: Windows PowerShell 5.1 exact PCM gate
         shell: powershell
