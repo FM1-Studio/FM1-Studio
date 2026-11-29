@@ -2276,19 +2276,8 @@ impl Cpu {
                 st_w(bus, w, a, self.regs[(s & 15) as usize]);
                 self.regs[b] = self.regs[b].wrapping_add(inc);
             }
-            Fast::LdPair { p, b, off } => {
-                // (the address before either load: a pair that holds the base overwrites it)
-                let a = match b { Base::Reg(r) => self.regs[(r & 15) as usize], Base::Sp => self.sp }.wrapping_add(off);
-                let lo = 2 * (p & 7) as usize;
-                self.regs[lo] = bus.read32(a);
-                self.regs[lo + 1] = bus.read32(a.wrapping_add(4));
-            }
-            Fast::StPair { p, b, off } => {
-                let a = match b { Base::Reg(r) => self.regs[(r & 15) as usize], Base::Sp => self.sp }.wrapping_add(off);
-                let lo = 2 * (p & 7) as usize;
-                bus.write32(a, self.regs[lo]);
-                bus.write32(a.wrapping_add(4), self.regs[lo + 1]);
-            }
+            Fast::LdPair { p, b, off } => self.exec_load_pair(bus, p, b, off),
+            Fast::StPair { p, b, off } => self.exec_store_pair(bus, p, b, off),
             _ => unreachable!("exec_rare: a hot op"),
         }
         None
@@ -3554,6 +3543,48 @@ impl Cpu {
         Ok(())
     }
 
+    // Shared semantics: the interpreter and optional specialized native helper call
+    // these exact same implementations. The caller retains its existing tick and IRQ handling.
+    #[inline(always)]
+    fn exec_pair_shift(&mut self, lo: usize, n: u32, op: u64) {
+        let x = (self.regs[lo + 1] as u64) << 32 | self.regs[lo] as u64;
+        let y = match op {
+            0 => if n >= 64 { 0 } else { x << n },
+            1 => {
+                let x = x as i64;
+                let lim = if x < 0 { i64::MIN } else { i64::MAX };
+                if x == 0 { 0 } else if n >= 64 || (x << n) >> n != x { lim as u64 } else { (x << n) as u64 }
+            }
+            2 => if n >= 64 { 0 } else { x >> n },
+            _ => ((x as i64) >> n.min(63)) as u64,
+        };
+        // only C: the last bit shifted out, kept for a count of 0 (an FM-1, pi32v2-isa
+        // lsl.pair.r)
+        if n != 0 {
+            let c = if op < 2 { x >> (64 - n.min(64)) } else { x >> (n.min(64) - 1) } & 1;
+            self.flags = (self.flags & !F_C) | if c != 0 { F_C } else { 0 };
+        }
+        self.regs[lo] = y as u32;
+        self.regs[lo + 1] = (y >> 32) as u32;
+    }
+
+    #[inline(always)]
+    fn exec_load_pair<B: Bus>(&mut self, bus: &mut B, p: u8, b: Base, off: u32) {
+        // (the address before either load: a pair that holds the base overwrites it)
+        let a = match b { Base::Reg(r) => self.regs[(r & 15) as usize], Base::Sp => self.sp }.wrapping_add(off);
+        let lo = 2 * (p & 7) as usize;
+        self.regs[lo] = bus.read32(a);
+        self.regs[lo + 1] = bus.read32(a.wrapping_add(4));
+    }
+
+    #[inline(always)]
+    fn exec_store_pair<B: Bus>(&mut self, bus: &mut B, p: u8, b: Base, off: u32) {
+        let a = match b { Base::Reg(r) => self.regs[(r & 15) as usize], Base::Sp => self.sp }.wrapping_add(off);
+        let lo = 2 * (p & 7) as usize;
+        bus.write32(a, self.regs[lo]);
+        bus.write32(a.wrapping_add(4), self.regs[lo + 1]);
+    }
+
     /// The instructions decoded from the raw word alone (routes 16, 18, 19, 21, 22, 32 to 41
     /// and 27, whose 4-byte form is RAW_POP_RETS_MASK): shared by `execute` and the `Fast::Raw` micro-op, so the two cannot drift.
     fn exec_raw<B: Bus>(&mut self, bus: &mut B, route: u8, raw: u32) {
@@ -3752,25 +3783,7 @@ impl Cpu {
                         let n = if by_reg { self.regs[((raw >> 24) & 0xf) as usize] & 0xff }
                             else { match (((raw >> 16) & 0xf) | (((raw >> 24) & 3) << 4)) as u32 { 0 => 64, n => n } };
                         let op = if by_reg { (raw >> 16) & 3 } else { (raw >> 26) & 3 };
-                        let x = (self.regs[hi] as u64) << 32 | self.regs[lo] as u64;
-                        let y = match op {
-                            0 => if n >= 64 { 0 } else { x << n },
-                            1 => {
-                                let x = x as i64;
-                                let lim = if x < 0 { i64::MIN } else { i64::MAX };
-                                if x == 0 { 0 } else if n >= 64 || (x << n) >> n != x { lim as u64 } else { (x << n) as u64 }
-                            }
-                            2 => if n >= 64 { 0 } else { x >> n },
-                            _ => ((x as i64) >> n.min(63)) as u64,
-                        };
-                        // only C: the last bit shifted out, kept for a count of 0 (an FM-1, pi32v2-isa
-                        // lsl.pair.r)
-                        if n != 0 {
-                            let c = if op < 2 { x >> (64 - n.min(64)) } else { x >> (n.min(64) - 1) } & 1;
-                            self.flags = (self.flags & !F_C) | if c != 0 { F_C } else { 0 };
-                        }
-                        self.regs[lo] = y as u32;
-                        self.regs[hi] = (y >> 32) as u32;
+                        self.exec_pair_shift(lo, n, op);
                     }
                     0xf8 | 0xfc | 0xfe => {
                         let a = self.regs[((raw >> 20) & 0xf) as usize];

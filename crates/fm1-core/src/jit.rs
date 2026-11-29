@@ -630,7 +630,7 @@ fn h_write<B: Bus>(ctx: *mut Ctx, addr: u32, v: u32, idx: u32, w: u32) {
 // profiling pays nothing for it
 code_abi! {
 /// Any op through the interpreter's own executor: bit 32 = jumped (target in the low word).
-fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next_pc: u32) -> u64 {
+fn h_op<B: Bus, const PROF: bool, const KIND: u8>(ctx: *mut Ctx, op: *const Fast, idx: u32, next_pc: u32) -> u64 {
     // SAFETY: as h_read; `op` points at a Fast the Jit keeps unchanged as long as this code (`Kept`).
     let ctx = unsafe { &mut *ctx };
     #[cfg(feature = "detail-profile")]
@@ -644,7 +644,32 @@ fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next
     if PROF {
         cpu.profile_helper(unsafe { &*op });
     }
-    let j = cpu.exec_fast(bus, unsafe { *op }, next_pc);
+    // KIND is chosen at JIT compile time, never from mutable guest data.
+    // 0 is the original executor; 1..4 are the immediate pair shifts
+    // (direction/saturation constant in each helper); 5/6 are pair load/store.
+    // Keep sync, stop_io, code-write/IRQ checks and the helper return ABI unchanged.
+    let f = unsafe { *op };
+    let j = match KIND {
+        1..=4 => {
+            let Fast::Raw { route: 21, raw } = f else { unreachable!("pair shift helper") };
+            debug_assert_eq!(raw & 0xff, 0xd0);
+            debug_assert_eq!((raw >> 26) & 3, (KIND - 1) as u32);
+            let n = ((raw >> 16) & 0xf) | (((raw >> 24) & 3) << 4);
+            cpu.exec_pair_shift(2 * ((raw >> 29) & 7) as usize, if n == 0 { 64 } else { n }, (KIND - 1) as u64);
+            None
+        }
+        5 => {
+            let Fast::LdPair { p, b, off } = f else { unreachable!("pair load helper") };
+            cpu.exec_load_pair(bus, p, b, off);
+            None
+        }
+        6 => {
+            let Fast::StPair { p, b, off } = f else { unreachable!("pair store helper") };
+            cpu.exec_store_pair(bus, p, b, off);
+            None
+        }
+        _ => cpu.exec_fast(bus, f, next_pc),
+    };
     if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
         ctx.brk = 1;
     }
@@ -728,11 +753,31 @@ fn insns(ops: &[crate::BOp]) -> u32 {
 /// The helper compiled code calls for an op it has no code of its own for: `h_op`, or for a
 /// quiet one `h_op_quiet` (the same arguments and result).
 fn op_helper<B: Bus>(op: &Fast, profile: bool) -> u64 {
+    #[cfg(all(target_arch = "x86_64", feature = "special-pair-helpers"))]
+    {
+        macro_rules! specialized {
+            ($kind:literal) => {
+                if profile { h_op::<B, true, $kind> as *const () as u64 }
+                else { h_op::<B, false, $kind> as *const () as u64 }
+            }
+        }
+        match *op {
+            Fast::Raw { route: 21, raw } if raw & 0xff == 0xd0 => {
+                return match (raw >> 26) & 3 {
+                    0 => specialized!(1), 1 => specialized!(2),
+                    2 => specialized!(3), _ => specialized!(4),
+                };
+            }
+            Fast::LdPair { .. } => return specialized!(5),
+            Fast::StPair { .. } => return specialized!(6),
+            _ => {}
+        }
+    }
     match (op.quiet(), profile) {
         (true, true) => h_op_quiet::<true> as *const () as u64,
         (true, false) => h_op_quiet::<false> as *const () as u64,
-        (false, true) => h_op::<B, true> as *const () as u64,
-        (false, false) => h_op::<B, false> as *const () as u64,
+        (false, true) => h_op::<B, true, 0> as *const () as u64,
+        (false, false) => h_op::<B, false, 0> as *const () as u64,
     }
 }
 
@@ -2699,6 +2744,68 @@ mod tests {
             assert_eq!(bus.data, reference.data, "{paths:?} case {case}: {block:?}");
         }
     }
+    // Compare the actual selected helper with the original helper. Cover all
+    // immediate encodings, aliases, sign/overflow/carry, stop_io, due ticks,
+    // address wrapping through the shared semantics, and RAM code-write checks.
+    #[cfg(all(target_arch = "x86_64", feature = "special-pair-helpers"))]
+    #[test]
+    fn specialized_pair_helpers_match_generic() {
+        type Helper = extern "sysv64" fn(*mut Ctx, *const Fast, u32, u32) -> u64;
+        fn invoke(f: Fast, regs: [u32;16], sp: u32, flags: u32, stopped: bool, specialized: bool) -> ([u32;16],u32,u32,u32,u32,u32,u64,Vec<u8>,u64,bool) {
+            let mut cpu = Cpu::new(0);
+            cpu.regs = regs; cpu.sp = sp; cpu.flags = flags;
+            cpu.stop_pc = if stopped { 0x2000000 } else { 0 };
+            let mut bus = Memory::new();
+            for (i,b) in bus.data.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(37); }
+            bus.mmio = 0x87654321; bus.due_on_mmio = true;
+            let mut ctx = Ctx {
+                cpu: &mut cpu, bus: (&mut bus as *mut Memory).cast(),
+                extra: 2, synced: 1, brk: 0, irq: 0,
+                slot: std::ptr::null_mut(), ver: 0, stop: 0, inside: 0,
+                pred: [0;3], code_version: Some(0),
+            };
+            let result = if specialized {
+                let func: Helper = unsafe { std::mem::transmute(op_helper::<Memory>(&f, false) as usize) };
+                func(&mut ctx, &f, 4, 0x2000004)
+            } else {
+                h_op::<Memory,false,0>(&mut ctx, &f, 4, 0x2000004)
+            };
+            (cpu.regs,cpu.flags,cpu.stop_io as u32,ctx.synced,ctx.brk,ctx.irq,result,bus.data,bus.version,bus.due)
+        }
+        for p in 0..8u32 {
+            for op in 0..4u32 {
+                for n in 0..64u32 {
+                    let raw = 0xe1d0 | (p<<29) | (op<<26) | ((n&15)<<16) | ((n>>4)<<24);
+                    let f = Fast::Raw { route:21, raw };
+                    for x in [0u64,1,u64::MAX,0x8000000000000000,0x7fffffffffffffff,0x1234567887654321] {
+                        let mut regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x10203041));
+                        regs[2*p as usize] = x as u32; regs[2*p as usize+1] = (x>>32) as u32;
+                        for stopped in [false,true] {
+                            assert_eq!(invoke(f,regs,128,0xf,stopped,true),invoke(f,regs,128,0xf,stopped,false),"{raw:08x}, {x:016x}");
+                        }
+                    }
+                }
+            }
+        }
+        for p in 0..8u8 {
+            for base in [Base::Reg(2*p), Base::Reg(2*p+1), Base::Reg(15), Base::Sp] {
+                for address in [64u32,MMIO] {
+                    let mut regs = std::array::from_fn(|r| (r as u32).wrapping_mul(0x12345678));
+                    if let Base::Reg(r) = base { regs[r as usize] = address; }
+                    for stopped in [false,true] {
+                        let ld = Fast::LdPair {p,b:base,off:4};
+                        assert_eq!(invoke(ld,regs,address,0x5,stopped,true),invoke(ld,regs,address,0x5,stopped,false));
+                        // Memory's fake MMIO supports read32 but not write32.
+                        if address != MMIO {
+                            let st = Fast::StPair {p,b:base,off:4};
+                            assert_eq!(invoke(st,regs,address,0x5,stopped,true),invoke(st,regs,address,0x5,stopped,false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_runners_stretch_leaves_where_a_call_would_end() {
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();

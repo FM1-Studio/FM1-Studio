@@ -11,3 +11,6 @@ fm1-isa = { path = "../fm1-isa" }
 [features]
 # Optional scoped native benchmark sampling; absent from standard builds.
 detail-profile = []
+
+# Experimental direct helper dispatch for x64 pair operations.
+special-pair-helpers = []
