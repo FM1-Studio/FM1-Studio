@@ -51,6 +51,7 @@ mod labels;
 mod panel;
 mod wav;
 mod panel_smk;
+mod live_report;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -839,6 +840,7 @@ struct AudioRing {
     /// The stream died after it had started (the exclusive one: the device unplugged or no
     /// longer answering): the emulation goes by the clock instead.
     dead: AtomicBool,
+    diag: Option<live_report::AudioCounters>,
 }
 
 fn start_audio(ring: Arc<AudioRing>, buffer: Option<u32>) -> Result<cpal::Stream, String> {
@@ -871,6 +873,10 @@ fn start_audio(ring: Arc<AudioRing>, buffer: Option<u32>) -> Result<cpal::Stream
     };
     eprintln!("audio: {} at {} Hz, {} channels, buffer {:?}", dev.name().unwrap_or_default(), config.sample_rate.0, config.channels, config.buffer_size);
     stream.play().map_err(|e| e.to_string())?;
+    if let Some(d) = &ring.diag {
+        d.rate.store(config.sample_rate.0 as u64, Ordering::Relaxed);
+        d.channels.store(config.channels as u64, Ordering::Relaxed);
+    }
     Ok(stream)
 }
 
@@ -879,11 +885,13 @@ fn output_stream(dev: &cpal::Device, config: &cpal::StreamConfig, ring: Arc<Audi
     let channels = config.channels as usize;
     let step = 44_100.0 / config.sample_rate.0 as f64; // source frames per output frame
     let (mut pos, mut cur, mut next) = (0.0f64, (0.0f32, 0.0f32), (0.0f32, 0.0f32));
+    let error_ring = ring.clone();
     dev.build_output_stream(
         config,
         move |out: &mut [f32], _| {
             let mut q = ring.q.lock().unwrap();
             let mut starved = false;
+            let mut missing = 0u64;
             for frame in out.chunks_mut(channels) {
                 pos += step;
                 while pos >= 1.0 {
@@ -893,6 +901,7 @@ fn output_stream(dev: &cpal::Device, config: &cpal::StreamConfig, ring: Arc<Audi
                         (Some(l), Some(r)) => (l as f32 / 32768.0, r as f32 / 32768.0),
                         _ => {
                             starved = true;
+                            missing += 1;
                             (0.0, 0.0)
                         }
                     };
@@ -903,11 +912,21 @@ fn output_stream(dev: &cpal::Device, config: &cpal::StreamConfig, ring: Arc<Audi
                     *s = if c % 2 == 0 { l } else { r };
                 }
             }
-            if starved && ring.started.load(Ordering::Relaxed) {
+            let started = ring.started.load(Ordering::Relaxed);
+            if starved && started {
                 ring.underruns.fetch_add(1, Ordering::Relaxed);
             }
+            drop(q);
+            if let Some(d) = &ring.diag {
+                d.callback(out, channels, if started { missing } else { 0 });
+            }
         },
-        |e| eprintln!("audio: {e}"),
+        move |e| {
+            if let Some(d) = &error_ring.diag {
+                d.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            eprintln!("audio: {e}");
+        },
         None,
     )
     .map_err(|e| e.to_string())
@@ -1774,8 +1793,25 @@ fn main() {
         }
     };
     let mut pot = m.soc.periph.adc_value[4];
+    let mut live_report = live_report::Report::from_env().unwrap_or_else(|e| {
+        eprintln!("live diagnostics: {e}");
+        std::process::exit(2);
+    });
+    let live_diagnostic = live_report.is_some();
+    if live_diagnostic {
+        if o.exclusive || o.flash.is_some() || o.usb || o.midi != "none" || m.soc.board != fm1_soc::Board::Fm1 {
+            eprintln!("live diagnostics require FM-1, shared output, --midi none, no --flash or --usb");
+            std::process::exit(2);
+        }
+        if !script_keys(&mut m) || m.soc.periph.script.is_empty() {
+            eprintln!("live diagnostics require a nonempty FM1_BENCH_KEYS script");
+            std::process::exit(2);
+        }
+    }
 
-    let ring = Arc::new(AudioRing { q: Mutex::new(VecDeque::new()), started: AtomicBool::new(false), underruns: AtomicU64::new(0), dead: AtomicBool::new(false) });
+    let ring = Arc::new(AudioRing { q: Mutex::new(VecDeque::new()), started: AtomicBool::new(false), underruns: AtomicU64::new(0), dead: AtomicBool::new(false),
+        diag: live_diagnostic.then(live_report::AudioCounters::default),
+    });
     #[cfg(windows)]
     let exclusive_on = o.exclusive
         && match exclusive::start(ring.clone()) {
@@ -1854,7 +1890,15 @@ fn main() {
             let mut target = AudioTarget::new(floor_ms, Instant::now());
             let mut underruns_seen = 0u64;
             let mut audio_lost = false;
+            let mut finish_reason = "closed";
+            if let Some(d) = live_report.as_mut() {
+                d.sample(&m, &ring, start, target.ms, audio_ok, audio_lost, offset_ms, "start");
+            }
             while !quit.load(Ordering::Relaxed) {
+                if live_report.as_ref().is_some_and(|d| start.elapsed().as_millis() >= d.duration_ms as u128) {
+                    finish_reason = "completed";
+                    break;
+                }
                 while let Ok(a) = rx.try_recv() {
                     m.soc.periph.apply(&a);
                 }
@@ -1886,12 +1930,16 @@ fn main() {
                     if let Err(e) = m.run(20_000) {
                         *status.lock().unwrap() = format!("halted: {e}");
                         halted(&e);
+                        finish_reason = "halted";
                         break;
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 if !m.soc.periph.audio.is_empty() {
+                    if let Some(d) = live_report.as_mut() {
+                        d.produced(&m.soc.periph.audio);
+                    }
                     let stopped = {
                         let mut r = recorder.lock().unwrap();
                         if let Some(w) = r.as_mut() {
@@ -1911,6 +1959,7 @@ fn main() {
                     let cap = 44_100 * 2 / 4; // 250 ms
                     if q.len() > cap {
                         let extra = q.len() - cap;
+                        if let Some(d) = live_report.as_mut() { d.dropped_frames += (extra / 2) as u64; }
                         q.drain(..extra);
                     }
                 }
@@ -1938,10 +1987,18 @@ fn main() {
                     if e / 2000 != stat_emu / 2000 {
                         eprintln!("[{:5.1} s] {}", e as f64 / 1000.0, status.lock().unwrap());
                     }
+                    if let Some(d) = live_report.as_mut() {
+                        d.sample(&m, &ring, start, target.ms, audio_ok, audio_lost, offset_ms, "sample");
+                    }
                     stat_emu = e;
                     stat_wall = Instant::now();
                     last_stat = Instant::now();
                 }
+            }
+            if let Some(mut d) = live_report.take() {
+                d.sample(&m, &ring, start, target.ms, audio_ok, audio_lost, offset_ms, finish_reason);
+                if let Err(e) = d.finish() { eprintln!("live report: {e}"); }
+                quit.store(true, Ordering::Relaxed);
             }
             save_flash(&m, flash.as_ref());
         })
@@ -2006,7 +2063,7 @@ fn main() {
 
     // F4 picked another firmware: what to start once this run has ended
     let mut next: Option<Vec<String>> = None;
-    while win.is_open() && !win.is_key_down(Key::Escape) && next.is_none() {
+    while win.is_open() && !win.is_key_down(Key::Escape) && next.is_none() && !(live_diagnostic && quit.load(Ordering::Relaxed)) {
         let turn = |i: usize, clicks: i32, enc_clicks: &mut [i32; 7], turning: &mut [u32; 8]| {
             enc_clicks[i] += clicks;
             turning[i] = 10;
@@ -2208,7 +2265,7 @@ fn main() {
                 Key::Up => turn(1, 1, &mut enc_clicks, &mut turning),
                 Key::Comma => turn(2, -1, &mut enc_clicks, &mut turning),
                 Key::Period => turn(2, 1, &mut enc_clicks, &mut turning),
-                Key::F4 => next = open_another(),
+                Key::F4 if !live_diagnostic => next = open_another(),
                 _ => {}
             }
         }
@@ -2244,6 +2301,7 @@ fn main() {
         if win.update_with_buffer(frame, fw, fh).is_err() {
             break;
         }
+        if let Some(d) = &ring.diag { d.gui_frames.fetch_add(1, Ordering::Relaxed); }
         if last_title.elapsed() >= Duration::from_millis(500) {
             let mut extra = String::new();
             if control.on {
